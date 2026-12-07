@@ -308,6 +308,7 @@ def _build_help_view(user) -> Tuple[str, InlineKeyboardMarkup]:
         admin_section = (
             "\n👑 <b>Admin Commands:</b>\n"
             "• <code>/stats</code> — Private bot analytics & user dashboard\n"
+            "• <code>/server</code> — Inspect Bot API server status & upload ceiling\n"
             "• <code>/changelog</code> — Latest release notes & broadcast draft\n"
             "• <code>/cookies</code> — Cookie diagnostics, paste upload, or <code>clear</code>\n"
             "• <code>/clean</code> — Purge leftover temp folders in <code>downloads/</code>\n"
@@ -330,8 +331,7 @@ def _build_help_view(user) -> Tuple[str, InlineKeyboardMarkup]:
         "• <code>/mp3 &lt;url&gt;</code> — Extract 192k MP3 audio + cover art\n"
         "• <code>/pfp &lt;user|url&gt;</code> — Download HD profile picture / avatar\n"
         "• <code>/stop</code> — Cancel active downloads & clear sessions\n"
-        "• <code>/ping</code> — Check latency, uptime & concurrency slots\n"
-        "• <code>/server</code> — Inspect 2 GB Local Bot API / Cloud API mode\n"
+        "• <code>/ping</code> — Check latency & bot uptime\n"
         "• <code>/about</code> — Architecture & version info\n"
         "• <code>/admin</code> — Contact developer / report a bug\n"
         f"{admin_section}\n"
@@ -341,9 +341,8 @@ def _build_help_view(user) -> Tuple[str, InlineKeyboardMarkup]:
     keyboard = InlineKeyboardMarkup([
         [
             InlineKeyboardButton("🏠 Main Menu", callback_data="open_start"),
-            InlineKeyboardButton("🚀 Server Status", callback_data="open_server"),
-        ],
-        [InlineKeyboardButton("💬 Chat with Admin", url=config.ADMIN_LINK)],
+            InlineKeyboardButton("💬 Contact Dev", url=config.ADMIN_LINK),
+        ]
     ])
     return help_text, keyboard
 
@@ -421,8 +420,8 @@ async def about_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     row = []
     if config.is_admin(user):
         row.append(InlineKeyboardButton("📜 Changelog", callback_data="show_changelog"))
-    row.append(InlineKeyboardButton("🚀 Server", callback_data="open_server"))
-    row.append(InlineKeyboardButton("💬 Admin", url=config.ADMIN_LINK))
+    row.append(InlineKeyboardButton("📖 Help", callback_data="open_help"))
+    row.append(InlineKeyboardButton("💬 Contact Dev", url=config.ADMIN_LINK))
 
     await update.effective_message.reply_text(
         about_text,
@@ -1829,7 +1828,7 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
         await query.message.reply_text(get_changelog_text(), parse_mode=ParseMode.HTML)
         return
 
-    # Navigation callbacks: Start, Help, Admin, Server Status
+    # Navigation callbacks: Start, Help, About, Admin
     if data == "open_start":
         bot_username = context.bot.username if (context.bot and context.bot.username) else ""
         text, keyboard = _build_start_view(user, bot_username)
@@ -1857,10 +1856,6 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
 
     if data == "open_about":
         await about_command(update, context)
-        return
-
-    if data == "open_server":
-        await server_status_command(update, context)
         return
 
     # 3. Refresh Analytics Dashboard (Admin only)
@@ -2142,21 +2137,27 @@ async def ping_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if config.is_admin(update.effective_user):
         ping_rows.append([
             InlineKeyboardButton("📊 Admin Stats", callback_data="refresh_stats"),
-            InlineKeyboardButton("🚀 Server", callback_data="open_server"),
+            InlineKeyboardButton("📖 Help", callback_data="open_help"),
         ])
     else:
         ping_rows.append([
             InlineKeyboardButton("📖 Help", callback_data="open_help"),
-            InlineKeyboardButton("🚀 Server", callback_data="open_server"),
+            InlineKeyboardButton("💬 Contact Dev", url=config.ADMIN_LINK),
         ])
-    ping_rows.append([InlineKeyboardButton("💬 Contact Dev", url=config.ADMIN_LINK)])
     keyboard = InlineKeyboardMarkup(ping_rows)
     await msg.edit_text(ping_text, reply_markup=keyboard, parse_mode=ParseMode.HTML)
 
 
 async def server_status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /server and /api - Show Local Telegram Bot API server status and unlimited capabilities."""
+    """Handle /server and /api (Admin only) - Show Local Telegram Bot API server status."""
     if not await check_user_auth(update, context):
+        return
+
+    if not config.is_admin(update.effective_user):
+        await update.effective_message.reply_text(
+            "⛔ <b>Access Denied:</b> Server diagnostics are restricted to the bot administrator.",
+            parse_mode=ParseMode.HTML,
+        )
         return
 
     import local_api_manager
@@ -2182,18 +2183,12 @@ async def server_status_command(update: Update, context: ContextTypes.DEFAULT_TY
         "💡 <b>Zero Size Ceilings:</b>\n"
         "Oversized videos, MP3s, archives, and multi-slide albums of ANY size are automatically split or batched cleanly!"
     )
-    server_rows = []
-    if config.is_admin(update.effective_user):
-        server_rows.append([
+    server_rows = [
+        [
             InlineKeyboardButton("📊 Admin Stats", callback_data="refresh_stats"),
             InlineKeyboardButton("🏠 Main Menu", callback_data="open_start"),
-        ])
-    else:
-        server_rows.append([
-            InlineKeyboardButton("📖 Help", callback_data="open_help"),
-            InlineKeyboardButton("🏠 Main Menu", callback_data="open_start"),
-        ])
-    server_rows.append([InlineKeyboardButton("💬 Contact Dev", url=config.ADMIN_LINK)])
+        ]
+    ]
     keyboard = InlineKeyboardMarkup(server_rows)
     await update.effective_message.reply_text(text, reply_markup=keyboard, parse_mode=ParseMode.HTML)
 
@@ -2377,14 +2372,14 @@ async def post_init(application: Application) -> None:
         BotCommand("mp3", "Extract MP3 audio (192kbps)"),
         BotCommand("pfp", "Download HD profile picture / avatar"),
         BotCommand("stop", "Stop active downloads & clear sessions"),
-        BotCommand("ping", "Check bot latency & server status"),
-        BotCommand("server", "Check API limits & engine mode"),
+        BotCommand("ping", "Check bot latency & status"),
         BotCommand("help", "User manual & instructions"),
         BotCommand("about", "About bot & specifications"),
         BotCommand("admin", "Contact developer / report a bug"),
     ]
     admin_commands = user_commands + [
         BotCommand("stats", "View private bot analytics (Admin)"),
+        BotCommand("server", "Check API limits & server status (Admin)"),
         BotCommand("cookies", "Cookie diagnostics & upload"),
         BotCommand("clean", "Purge leftover temp downloads"),
         BotCommand("changelog", "View latest release notes"),
