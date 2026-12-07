@@ -272,6 +272,7 @@ def _build_start_view(user, bot_username: str = "") -> Tuple[str, InlineKeyboard
         "• <code>/mp3 &lt;link&gt;</code> — Extract 192 kbps MP3 with album artwork\n"
         "• <code>/pfp &lt;user or link&gt;</code> — Full-resolution profile avatar across 8+ platforms\n"
         "• <code>/stop</code> — Cancel active downloads & clear sessions\n"
+        "• <code>/channels</code> — Mod APKs, 4K Wallpapers & Community channels\n"
         "• <code>/server</code> • <code>/stats</code> • <code>/ping</code> • <code>/help</code>\n\n"
         f"💬 <b>Community:</b> <a href=\"https://t.me/BootScreenCommunity\">@BootScreenCommunity</a> • "
         f"👑 <b>Dev:</b> <a href=\"{config.ADMIN_LINK}\">{config.ADMIN_USERNAME}</a>"
@@ -284,9 +285,13 @@ def _build_start_view(user, bot_username: str = "") -> Tuple[str, InlineKeyboard
         InlineKeyboardButton("📖 User Guide", callback_data="open_help"),
         InlineKeyboardButton("🚀 Server & Limits", callback_data="open_server"),
     ])
+    promo_row = get_promo_buttons_row()
+    if promo_row:
+        keyboard.append(promo_row)
     keyboard.append([
-        InlineKeyboardButton("📊 Live Stats", callback_data="refresh_stats"),
-        InlineKeyboardButton("💬 Contact Admin", callback_data="open_admin"),
+        InlineKeyboardButton("🌟 All Channels", callback_data="open_channels"),
+        InlineKeyboardButton("📊 Stats", callback_data="refresh_stats"),
+        InlineKeyboardButton("💬 Admin", callback_data="open_admin"),
     ])
     return welcome_text, InlineKeyboardMarkup(keyboard)
 
@@ -338,6 +343,7 @@ def _build_help_view(user) -> Tuple[str, InlineKeyboardMarkup]:
         "• <code>/stop</code> — Cancel active downloads & clear sessions\n"
         "• <code>/ping</code> — Check latency, uptime & concurrency slots\n"
         "• <code>/server</code> — Inspect 2 GB Local Bot API / Cloud API mode\n"
+        "• <code>/channels</code> — Explore official Mod APK & 4K Wallpaper channels\n"
         "• <code>/stats</code> — View download analytics\n"
         "• <code>/about</code> — Architecture & version info\n"
         "• <code>/admin</code> — Developer contact & support\n"
@@ -346,13 +352,20 @@ def _build_help_view(user) -> Tuple[str, InlineKeyboardMarkup]:
         f"👑 <b>Dev:</b> <a href=\"{config.ADMIN_LINK}\">{config.ADMIN_USERNAME}</a>"
     )
 
-    keyboard = InlineKeyboardMarkup([
+    rows = [
         [
             InlineKeyboardButton("🏠 Main Menu", callback_data="open_start"),
             InlineKeyboardButton("🚀 Server Status", callback_data="open_server"),
-        ],
-        [InlineKeyboardButton("💬 Chat with Admin", url=config.ADMIN_LINK)],
+        ]
+    ]
+    promo_row = get_promo_buttons_row()
+    if promo_row:
+        rows.append(promo_row)
+    rows.append([
+        InlineKeyboardButton("🌟 Channel Network", callback_data="open_channels"),
+        InlineKeyboardButton("💬 Chat with Admin", url=config.ADMIN_LINK),
     ])
+    keyboard = InlineKeyboardMarkup(rows)
     return help_text, keyboard
 
 
@@ -365,6 +378,60 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await update.effective_message.reply_text(
         help_text,
         reply_markup=reply_markup,
+        parse_mode=ParseMode.HTML,
+        disable_web_page_preview=True,
+    )
+
+
+def _build_channels_view() -> Tuple[str, InlineKeyboardMarkup]:
+    """Build curated channel promotion showcase with Mod APKs, 4K Wallpapers, Updates & Community."""
+    mod_handle = getattr(config, "MOD_APK_CHANNEL", "").strip()
+    wall_handle = getattr(config, "WALLPAPER_CHANNEL", "").strip()
+    comm_handle = getattr(config, "COMMUNITY_CHANNEL", "").strip()
+    upd_handle = getattr(config, "UPDATES_CHANNEL", "").strip()
+
+    lines = [
+        "🌟 <b>Official Channel Network</b>",
+        "━━━━━━━━━━━━━━━━━━━━━━━━━━━\n",
+        "Unlock our curated Telegram ecosystem for daily apps, setups, and bot updates:\n",
+    ]
+    if mod_handle:
+        lines.append(f"📱 <b>Mod APKs & Unlocked Apps:</b> @{html.escape(mod_handle)}\n  <i>Verified ad-free, patched & premium Android builds</i>")
+    if wall_handle:
+        lines.append(f"🖼️ <b>4K & AMOLED Wallpapers:</b> @{html.escape(wall_handle)}\n  <i>Hand-picked ultra-HD mobile & desktop artwork</i>")
+    if upd_handle and upd_handle.lower() not in ("none", "off", "false", "disable", "disabled"):
+        lines.append(f"📢 <b>Official Updates Channel:</b> @{html.escape(upd_handle)}\n  <i>Feature releases, announcements & changelogs</i>")
+    if comm_handle:
+        lines.append(f"💬 <b>Community Discussion:</b> @{html.escape(comm_handle)}\n  <i>Support, link requests & user feedback</i>")
+    lines.append("\n👇 <i>Tap any button below to join!</i>")
+
+    rows = []
+    promo_row = get_promo_buttons_row()
+    if promo_row:
+        rows.append(promo_row)
+    network_row = []
+    if getattr(config, "UPDATES_CHANNEL_URL", ""):
+        network_row.append(InlineKeyboardButton("📢 Updates Channel", url=config.UPDATES_CHANNEL_URL))
+    if getattr(config, "COMMUNITY_CHANNEL_URL", ""):
+        network_row.append(InlineKeyboardButton("💬 Community Chat", url=config.COMMUNITY_CHANNEL_URL))
+    if network_row:
+        rows.append(network_row)
+    rows.append([
+        InlineKeyboardButton("🏠 Main Menu", callback_data="open_start"),
+        InlineKeyboardButton("💬 Contact Developer", url=config.ADMIN_LINK),
+    ])
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+async def channels_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /channels and /explore commands to showcase Mod APK, Wallpaper & Community channels."""
+    if not await check_user_auth(update, context):
+        return
+
+    text, keyboard = _build_channels_view()
+    await update.effective_message.reply_text(
+        text,
+        reply_markup=keyboard,
         parse_mode=ParseMode.HTML,
         disable_web_page_preview=True,
     )
@@ -425,10 +492,14 @@ async def about_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         row.append(InlineKeyboardButton("📜 Changelog", callback_data="show_changelog"))
     row.append(InlineKeyboardButton("🚀 Server", callback_data="open_server"))
     row.append(InlineKeyboardButton("💬 Admin", url=config.ADMIN_LINK))
+    rows = [row]
+    promo_row = get_promo_buttons_row()
+    if promo_row:
+        rows.append(promo_row)
 
     await update.effective_message.reply_text(
         about_text,
-        reply_markup=InlineKeyboardMarkup([row]),
+        reply_markup=InlineKeyboardMarkup(rows),
         parse_mode=ParseMode.HTML,
         disable_web_page_preview=True,
     )
@@ -478,9 +549,15 @@ def _build_stats_view(user) -> tuple[str, InlineKeyboardMarkup]:
         ])
     else:
         text = analytics.format_public_dashboard()
-        keyboard = InlineKeyboardMarkup([
-            [InlineKeyboardButton("💬 Contact Admin", url=config.ADMIN_LINK)]
+        rows = []
+        promo_row = get_promo_buttons_row()
+        if promo_row:
+            rows.append(promo_row)
+        rows.append([
+            InlineKeyboardButton("🌟 All Channels", callback_data="open_channels"),
+            InlineKeyboardButton("💬 Contact Admin", url=config.ADMIN_LINK),
         ])
+        keyboard = InlineKeyboardMarkup(rows)
     return text, keyboard
 
 
@@ -607,11 +684,38 @@ def format_duration(seconds: float) -> str:
     return f"{mins:02d}:{secs:02d}"
 
 
+def get_promo_buttons_row() -> List[InlineKeyboardButton]:
+    """Build promotional channel buttons row (Mod APKs + 4K Wallpapers) when enabled."""
+    if not getattr(config, "PROMO_CHANNELS_ENABLED", False):
+        return []
+    row: List[InlineKeyboardButton] = []
+    if getattr(config, "MOD_APK_URL", ""):
+        row.append(InlineKeyboardButton("📱 Mod APKs", url=config.MOD_APK_URL))
+    if getattr(config, "WALLPAPER_URL", ""):
+        row.append(InlineKeyboardButton("🖼️ 4K Wallpapers", url=config.WALLPAPER_URL))
+    return row
+
+
+def get_promo_caption_footer() -> str:
+    """Build tasteful promotional footer for delivered media captions when enabled."""
+    if not getattr(config, "PROMO_CHANNELS_ENABLED", False):
+        return ""
+    links: List[str] = []
+    if getattr(config, "MOD_APK_URL", "") and getattr(config, "MOD_APK_CHANNEL", ""):
+        links.append(f"📱 <a href=\"{config.MOD_APK_URL}\">Mod APKs</a>")
+    if getattr(config, "WALLPAPER_URL", "") and getattr(config, "WALLPAPER_CHANNEL", ""):
+        links.append(f"🖼️ <a href=\"{config.WALLPAPER_URL}\">4K Wallpapers</a>")
+    if not links:
+        return ""
+    joined = " • ".join(links)
+    return f"\n\n✨ <b>Explore More:</b> {joined}"
+
+
 def get_media_post_keyboard(
     vid_session_id: Optional[str] = None,
     doc_session_id: Optional[str] = None,
 ) -> Optional[InlineKeyboardMarkup]:
-    """Build the action keyboard attached to media outputs."""
+    """Build action + channel promotion keyboard attached to media outputs."""
     rows = []
     action_row = []
     if vid_session_id:
@@ -624,6 +728,9 @@ def get_media_post_keyboard(
         )
     if action_row:
         rows.append(action_row)
+    promo_row = get_promo_buttons_row()
+    if promo_row:
+        rows.append(promo_row)
     return InlineKeyboardMarkup(rows) if rows else None
 
 
@@ -787,7 +894,7 @@ async def _run_execute_download(
                     if bio:
                         clean_bio = " ".join(bio.split())[:200] + ("..." if len(bio) > 200 else "")
                         caption += f"\n▫️ <b>Bio:</b> <i>{html.escape(clean_bio)}</i>"
-                    caption += f"\n▫️ <b>Size:</b> {filesize_mb:.2f} MB"
+                    caption += f"\n▫️ <b>Size:</b> {filesize_mb:.2f} MB{get_promo_caption_footer()}"
 
                     pfp_buttons = []
                     action_row = []
@@ -797,6 +904,9 @@ async def _run_execute_download(
                         action_row.append(InlineKeyboardButton("📁 Full HD File", callback_data=f"dl:doc:{vid_session_id}"))
                     if action_row:
                         pfp_buttons.append(action_row)
+                    promo_row = get_promo_buttons_row()
+                    if promo_row:
+                        pfp_buttons.append(promo_row)
                     pfp_keyboard = InlineKeyboardMarkup(pfp_buttons) if pfp_buttons else None
 
                     with open(file_path, "rb") as f:
@@ -867,7 +977,7 @@ async def _run_execute_download(
                     caption = (
                         f"🖼️ <b>{html.escape(title[:100])}</b>\n\n"
                         f"▫️ <b>Platform:</b> {html.escape(platform)}\n"
-                        f"▫️ <b>Size:</b> {filesize_mb:.1f} MB"
+                        f"▫️ <b>Size:</b> {filesize_mb:.1f} MB{get_promo_caption_footer()}"
                     )
                     photo_keyboard = get_media_post_keyboard(
                         vid_session_id=vid_session_id if is_video_link else None,
@@ -945,7 +1055,7 @@ async def _run_execute_download(
                         f"📸 <b>{html.escape(title[:100])}</b>\n\n"
                         f"▫️ <b>Platform:</b> {html.escape(platform)}\n"
                         f"▫️ <b>Items:</b> {item_count} files\n"
-                        f"▫️ <b>Total Size:</b> {filesize_mb:.1f} MB"
+                        f"▫️ <b>Total Size:</b> {filesize_mb:.1f} MB{get_promo_caption_footer()}"
                     )
                     has_video_in_album = any(fp.suffix.lower() in VIDEO_EXTS for fp in file_paths)
                     album_kb = get_media_post_keyboard(vid_session_id if (has_video_in_album or is_video_link) else None)
@@ -1039,7 +1149,7 @@ async def _run_execute_download(
                                     f"✨ <b>Download complete!</b>\n\n"
                                     f"📸 <b>{html.escape(title[:100])}</b>\n"
                                     f"▫️ <b>Platform:</b> {html.escape(platform)} ({item_count} files)\n"
-                                    f"▫️ <b>Total Size:</b> {filesize_mb:.1f} MB"
+                                    f"▫️ <b>Total Size:</b> {filesize_mb:.1f} MB{get_promo_caption_footer()}"
                                 ),
                                 reply_markup=album_kb,
                                 parse_mode=ParseMode.HTML,
@@ -1061,11 +1171,13 @@ async def _run_execute_download(
 
                     for part_idx, dp in enumerate(doc_paths):
                         part_size_mb = Path(dp).stat().st_size / (1024 * 1024)
+                        is_last = (part_idx == len(doc_paths) - 1)
+                        promo_tail = get_promo_caption_footer() if is_last else ""
                         if is_split_doc:
                             part_caption = (
                                 f"📦 <b>{html.escape(title[:85])}</b> (Part {part_idx + 1}/{len(doc_paths)})\n\n"
                                 f"▫️ <b>Platform:</b> {html.escape(platform)}\n"
-                                f"▫️ <b>Part Size:</b> {part_size_mb:.1f} MB (Total: {filesize_mb:.1f} MB)"
+                                f"▫️ <b>Part Size:</b> {part_size_mb:.1f} MB (Total: {filesize_mb:.1f} MB){promo_tail}"
                             )
                             plain_caption = (
                                 f"📦 {title[:85]} (Part {part_idx + 1}/{len(doc_paths)})\n\n"
@@ -1075,10 +1187,9 @@ async def _run_execute_download(
                             part_caption = (
                                 f"📦 <b>{html.escape(title[:100])}</b>\n\n"
                                 f"▫️ <b>Platform:</b> {html.escape(platform)}\n"
-                                f"▫️ <b>Size:</b> {filesize_mb:.1f} MB"
+                                f"▫️ <b>Size:</b> {filesize_mb:.1f} MB{promo_tail}"
                             )
                             plain_caption = f"📦 {title[:100]}\n\n▫️ Platform: {platform}\n▫️ Size: {filesize_mb:.1f} MB"
-                        is_last = (part_idx == len(doc_paths) - 1)
                         with open(dp, "rb") as f:
                             try:
                                 await context.bot.send_document(
@@ -1115,14 +1226,15 @@ async def _run_execute_download(
                     if desc:
                         clean_desc = desc[:300] + ("..." if len(desc) > 300 else "")
                         caption += f"\n\n<i>{html.escape(clean_desc)}</i>"
-                    caption += f"\n\n▫️ <b>Platform:</b> {html.escape(platform)}"
+                    caption += f"\n\n▫️ <b>Platform:</b> {html.escape(platform)}{get_promo_caption_footer()}"
 
-                    article_keyboard = None
                     article_buttons = []
                     if source_url and source_url.startswith("http"):
                         article_buttons.append([InlineKeyboardButton("📖 Read Full Article", url=source_url)])
-                    if article_buttons:
-                        article_keyboard = InlineKeyboardMarkup(article_buttons)
+                    promo_row = get_promo_buttons_row()
+                    if promo_row:
+                        article_buttons.append(promo_row)
+                    article_keyboard = InlineKeyboardMarkup(article_buttons) if article_buttons else None
 
                     if file_path and Path(file_path).exists():
                         await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_PHOTO)
@@ -1205,11 +1317,13 @@ async def _run_execute_download(
                             total_parts = len(file_paths)
                             for part_idx, part_path in enumerate(file_paths):
                                 part_size_mb = part_path.stat().st_size / (1024 * 1024)
+                                is_last_part = (part_idx == total_parts - 1)
+                                promo_tail = get_promo_caption_footer() if is_last_part else ""
                                 part_caption = (
                                     f"🎬 <b>{html.escape(title[:85])}</b> (Part {part_idx + 1}/{total_parts})\n\n"
                                     f"▫️ <b>Platform:</b> {html.escape(platform)}\n"
                                     f"▫️ <b>Part Size:</b> {part_size_mb:.1f} MB (Total: {filesize_mb:.1f} MB)\n\n"
-                                    f"✂️ <i>Auto-split 2GB+ video delivery • Seamless playback</i>"
+                                    f"✂️ <i>Auto-split 2GB+ video delivery • Seamless playback</i>{promo_tail}"
                                 )
                                 with open(part_path, "rb") as pf:
                                     try:
@@ -1294,7 +1408,7 @@ async def _run_execute_download(
                             caption = (
                                 f"🎬 <b>{html.escape(title[:100])}</b>\n\n"
                                 f"▫️ <b>Platform:</b> {html.escape(platform)}\n"
-                                f"▫️ <b>Size:</b> {filesize_mb:.1f} MB{dur_line}{comp_str}"
+                                f"▫️ <b>Size:</b> {filesize_mb:.1f} MB{dur_line}{comp_str}{get_promo_caption_footer()}"
                             )
 
                             with open(file_path, "rb") as f:
@@ -1493,7 +1607,7 @@ async def _run_execute_download(
                     f"🎵 <b>{html.escape(title[:100])}</b>\n\n"
                     f"▫️ <b>Platform:</b> {html.escape(platform)}\n"
                     f"▫️ <b>Format:</b> MP3 (192 kbps)\n"
-                    f"▫️ <b>Size:</b> {filesize_mb:.1f} MB{dur_line}"
+                    f"▫️ <b>Size:</b> {filesize_mb:.1f} MB{dur_line}{get_promo_caption_footer()}"
                 )
                 audio_keyboard = get_media_post_keyboard()
 
@@ -1825,6 +1939,10 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
         await server_status_command(update, context)
         return
 
+    if data == "open_channels":
+        await channels_command(update, context)
+        return
+
     # 3. Refresh Analytics Dashboard
     if data == "refresh_stats":
         text, keyboard = _build_stats_view(update.effective_user)
@@ -1891,12 +2009,16 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
         stored_path = session.get("file_path")
         if stored_path and Path(stored_path).exists():
             await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_DOCUMENT)
-            doc_caption = f"📁 <b>Full-Resolution File (Original Quality)</b>\n▫️ <b>Platform:</b> {html.escape(platform)}"
+            doc_caption = (
+                f"📁 <b>Full-Resolution File (Original Quality)</b>\n"
+                f"▫️ <b>Platform:</b> {html.escape(platform)}{get_promo_caption_footer()}"
+            )
             with open(stored_path, "rb") as f:
                 await query.message.reply_document(
                     document=f,
                     caption=doc_caption,
                     parse_mode=ParseMode.HTML,
+                    reply_markup=get_media_post_keyboard(),
                     read_timeout=300,
                     write_timeout=300,
                 )
@@ -2309,6 +2431,7 @@ async def post_init(application: Application) -> None:
         BotCommand("mp3", "Extract MP3 audio (192kbps)"),
         BotCommand("pfp", "Download HD profile picture / avatar"),
         BotCommand("stop", "Stop active downloads & clear sessions"),
+        BotCommand("channels", "Explore Mod APK & 4K Wallpaper channels"),
         BotCommand("ping", "Check bot latency & server status"),
         BotCommand("server", "Check API limits & engine mode"),
         BotCommand("stats", "View download analytics"),
@@ -2466,6 +2589,8 @@ def main():
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("dl", download_command))
     app.add_handler(CommandHandler("download", download_command))
+    app.add_handler(CommandHandler("channels", channels_command))
+    app.add_handler(CommandHandler("explore", channels_command))
     app.add_handler(CommandHandler("server", server_status_command))
     app.add_handler(CommandHandler("api", server_status_command))
     app.add_handler(CommandHandler("admin", admin_command))

@@ -108,6 +108,22 @@ ENABLE_VIDEO_COMPRESSION = os.getenv("ENABLE_VIDEO_COMPRESSION", "false").lower(
 # Forced channel membership (set to empty or "none" to disable)
 FORCE_SUB_CHANNEL = os.getenv("FORCE_SUB_CHANNEL", "@Bootscreen").strip()
 
+# Community & Promotional Partner Channels (Mod APKs + 4K Wallpapers + Updates)
+PROMO_CHANNELS_ENABLED = os.getenv("PROMO_CHANNELS_ENABLED", "true").lower() in ("1", "true", "yes")
+MOD_APK_CHANNEL = os.getenv("MOD_APK_CHANNEL", "ModRepository").strip().lstrip("@")
+WALLPAPER_CHANNEL = os.getenv("WALLPAPER_CHANNEL", "WallpapersRepository").strip().lstrip("@")
+COMMUNITY_CHANNEL = os.getenv("COMMUNITY_CHANNEL", "BootScreenCommunity").strip().lstrip("@")
+UPDATES_CHANNEL = (os.getenv("UPDATES_CHANNEL", "") or FORCE_SUB_CHANNEL).strip().lstrip("@")
+
+MOD_APK_URL = f"https://t.me/{MOD_APK_CHANNEL}" if MOD_APK_CHANNEL else ""
+WALLPAPER_URL = f"https://t.me/{WALLPAPER_CHANNEL}" if WALLPAPER_CHANNEL else ""
+COMMUNITY_CHANNEL_URL = f"https://t.me/{COMMUNITY_CHANNEL}" if COMMUNITY_CHANNEL else ""
+UPDATES_CHANNEL_URL = (
+    f"https://t.me/{UPDATES_CHANNEL}"
+    if UPDATES_CHANNEL and UPDATES_CHANNEL.lower() not in ("none", "off", "false", "disable", "disabled")
+    else ""
+)
+
 # Optional: Restrict bot access to specific Telegram user IDs
 _allowed_raw = os.getenv("ALLOWED_TELEGRAM_USER_IDS", "").strip()
 ALLOWED_TELEGRAM_USER_IDS = [
