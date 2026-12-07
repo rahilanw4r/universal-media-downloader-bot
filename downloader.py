@@ -13,9 +13,10 @@ import logging
 import subprocess
 import http.cookiejar
 import math
+import random
 import uuid
 import urllib.parse
-from urllib.parse import quote, unquote, urlparse, parse_qs, urlencode, urlunparse
+from urllib.parse import quote, unquote, urlparse, urljoin, parse_qs, urlencode, urlunparse
 from pathlib import Path
 from typing import Optional, Dict, Any, List, Callable, Tuple
 from concurrent.futures import ThreadPoolExecutor
@@ -159,6 +160,9 @@ PLATFORM_DOMAINS = {
     "1024tera.com": "TeraBox",
     "1024terabox.com": "TeraBox",
     "terasharelink.com": "TeraBox",
+    "terasharefile.com": "TeraBox",
+    "terafileshare.com": "TeraBox",
+    "teraboxshare.com": "TeraBox",
     "teraboxlink.com": "TeraBox",
     "freeterabox.com": "TeraBox",
     "4funbox.com": "TeraBox",
@@ -186,6 +190,9 @@ TERABOX_DOMAINS = (
     "1024tera.com",
     "1024terabox.com",
     "terasharelink.com",
+    "terasharefile.com",
+    "terafileshare.com",
+    "teraboxshare.com",
     "teraboxlink.com",
     "freeterabox.com",
     "4funbox.com",
@@ -886,7 +893,7 @@ def extract_diskwala_id(url: str) -> str:
         if "id" in qs and qs["id"]:
             return qs["id"][0].strip()
         path = parsed.path.strip("/")
-        for prefix in ("app/", "s/", "c/", "file/"):
+        for prefix in ("app/", "s/", "c/", "file/", "playlist/"):
             if prefix in path:
                 return path.split(prefix)[1].split("/")[0].split("?")[0].strip()
         parts = [p for p in path.split("/") if p]
@@ -1172,6 +1179,9 @@ class MediaDownloader:
         """Stream an HTTP response to disk with 512 KB buffering and throttled progress updates."""
         with requests.get(url, headers=headers, stream=True, timeout=timeout) as resp:
             resp.raise_for_status()
+            ctype = (resp.headers.get("content-type") or "").lower()
+            if "text/html" in ctype and out_path.suffix.lower() not in (".html", ".htm"):
+                raise DownloaderError("Upstream returned an HTML verification page instead of media.")
             total_bytes = int(resp.headers.get("content-length", 0)) or expected_size
             downloaded = 0
             last_t = time.time()
@@ -1181,6 +1191,10 @@ class MediaDownloader:
                 for chunk in resp.iter_content(chunk_size=STREAM_CHUNK_SIZE):
                     if not chunk:
                         continue
+                    if downloaded == 0:
+                        head_sniff = chunk[:64].lstrip().lower()
+                        if head_sniff.startswith((b"<!doctype", b"<html")) and out_path.suffix.lower() not in (".html", ".htm"):
+                            raise DownloaderError("Upstream returned an HTML error page instead of media.")
                     f.write(chunk)
                     downloaded += len(chunk)
                     cur_t = time.time()
@@ -1853,6 +1867,503 @@ class MediaDownloader:
 
         return None
 
+    _TERABOX_TB_CACHE: Dict[str, Any] = {"ts": 0.0, "cfg": None}
+
+    @staticmethod
+    def _create_cloud_session():
+        """Create an HTTP session with Chrome TLS fingerprint when curl_cffi is available."""
+        if cffi_requests:
+            try:
+                return cffi_requests.Session(impersonate="chrome124")
+            except Exception:
+                pass
+        return requests.Session()
+
+    @staticmethod
+    def _load_terabox_ndus() -> str:
+        """Read optional TeraBox `ndus` session cookie from env or cookies file."""
+        raw_cookie = os.getenv("TERABOX_COOKIE", "").strip() or os.getenv("NDUS", "").strip()
+        if raw_cookie:
+            if "ndus=" in raw_cookie:
+                return raw_cookie.split("ndus=")[1].split(";")[0].strip()
+            return raw_cookie
+        cookies_path = getattr(config, "COOKIES_FILE", None)
+        if cookies_path and Path(cookies_path).exists():
+            try:
+                with open(cookies_path, "r", encoding="utf-8", errors="ignore") as f:
+                    for line in f:
+                        if "ndus" not in line:
+                            continue
+                        if "\t" in line:
+                            parts = line.strip().split("\t")
+                            if len(parts) >= 7 and "ndus" in parts[5]:
+                                return parts[6].strip()
+                        elif "ndus=" in line:
+                            return line.split("ndus=")[1].split(";")[0].split()[0].strip()
+            except Exception:
+                pass
+        return ""
+
+    @staticmethod
+    def _extract_terabox_tokens(html_text: str) -> Tuple[str, str]:
+        """Extract (jsToken, dp_logid) from TeraBox share HTML."""
+        js_token = ""
+        m = re.search(r'fn%28%22([A-Fa-f0-9]+)%22%29', html_text)
+        if m:
+            js_token = m.group(1)
+        elif "fn%28%22" in html_text and "%22%29" in html_text:
+            js_token = html_text.split("fn%28%22")[1].split("%22%29")[0]
+        if not js_token:
+            m2 = re.search(r'eval\(decodeURIComponent\(`([^`]+)`\)\)', html_text)
+            if m2:
+                decoded = unquote(m2.group(1))
+                m3 = re.search(r'fn\("([A-Fa-f0-9]+)"\)', decoded)
+                if m3:
+                    js_token = m3.group(1)
+        if not js_token and "jsToken" in html_text:
+            js_m = re.search(r'jsToken\s*[:=]\s*["\']([^"\']+)["\']', html_text)
+            if js_m:
+                js_token = js_m.group(1)
+
+        log_m = re.search(r'dp-logid=([0-9]+)', html_text)
+        dp_logid = log_m.group(1) if log_m else str(random.randint(400_000_000_000_000_000, 999_999_999_999_999_999))
+        return js_token.strip(), dp_logid
+
+    @staticmethod
+    def _pick_primary_cloud_file(items: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """Choose the primary downloadable media/archive item from a TeraBox file list."""
+        files = [x for x in (items or []) if isinstance(x, dict) and str(x.get("isdir", "0")) != "1"]
+        if not files:
+            return None
+
+        def _score(item: Dict[str, Any]) -> Tuple[int, int]:
+            name = (item.get("server_filename") or item.get("filename") or item.get("file_name") or "").lower()
+            ext = Path(name).suffix
+            is_primary = 1 if (ext in VIDEO_EXTS or ext in AUDIO_EXTS or ext in IMAGE_EXTS or ext in {".zip", ".rar", ".7z", ".apk", ".pdf"}) else 0
+            try:
+                sz = int(item.get("size") or item.get("size_bytes") or 0)
+            except Exception:
+                sz = 0
+            return (is_primary, sz)
+
+        return max(files, key=_score)
+
+    @classmethod
+    def _get_terabox_worker_config(cls) -> Dict[str, Any]:
+        """Dynamically fetch & cache the active backend config from terabox.hnn.workers.dev."""
+        now = time.time()
+        cached = cls._TERABOX_TB_CACHE.get("cfg")
+        if cached and (now - cls._TERABOX_TB_CACHE.get("ts", 0.0)) < 900:
+            return cached
+
+        cfg: Dict[str, Any] = {
+            "base": "https://tbx.indexsubtitle.cc",
+            "key": "",
+            "workers": [],
+            "wkey": "tbpx",
+        }
+        try:
+            sess = cls._create_cloud_session()
+            r = sess.get("https://terabox.hnn.workers.dev/", timeout=8)
+            if r.status_code == 200 and r.text:
+                m_base = re.search(r'base:\s*"([^"]+)"', r.text)
+                m_key = re.search(r'key:\s*"([^"]+)"', r.text)
+                m_wkey = re.search(r'wkey:\s*"([^"]+)"', r.text)
+                workers = re.findall(r'"(https://[^"]+\.workers\.dev)"', r.text)
+                if m_base:
+                    cfg["base"] = m_base.group(1).rstrip("/")
+                if m_key:
+                    cfg["key"] = m_key.group(1)
+                if m_wkey:
+                    cfg["wkey"] = m_wkey.group(1)
+                if workers:
+                    cfg["workers"] = workers
+                cls._TERABOX_TB_CACHE = {"ts": now, "cfg": cfg}
+        except Exception as e:
+            logger.debug("Failed refreshing terabox.hnn config: %s", e)
+        return cfg
+
+    @staticmethod
+    def _terabox_fetch_share_items(
+        sess: Any,
+        web_host: str,
+        surl: str,
+        headers: Dict[str, str],
+        ndus_cookie: str,
+    ) -> Tuple[Optional[Dict[str, Any]], List[Dict[str, Any]], str, str, str]:
+        """Resolve shorturlinfo (and subfolders if root is a folder) on a TeraBox host."""
+        referer = f"https://{web_host}/wap/share/filelist?surl={surl}&clearCache=1"
+        req_headers = {
+            "User-Agent": headers["User-Agent"],
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+        if ndus_cookie:
+            req_headers["Cookie"] = f"ndus={ndus_cookie}"
+
+        page_resp = sess.get(referer, headers=req_headers, timeout=10, allow_redirects=True)
+        if page_resp.status_code != 200 or not page_resp.text:
+            return None, [], "", "", referer
+        js_token, dp_logid = MediaDownloader._extract_terabox_tokens(page_resp.text)
+        if not js_token:
+            return None, [], "", "", referer
+
+        shorturl_param = surl if surl.startswith("1") else f"1{surl}"
+        api_headers = {
+            "User-Agent": headers["User-Agent"],
+            "Accept": "application/json, text/plain, */*",
+            "Referer": page_resp.url or referer,
+            "Origin": f"https://{web_host}",
+        }
+        if ndus_cookie:
+            api_headers["Cookie"] = f"ndus={ndus_cookie}"
+
+        info_resp = sess.get(
+            f"https://{web_host}/api/shorturlinfo",
+            params={
+                "app_id": "250528",
+                "shorturl": shorturl_param,
+                "root": "1",
+                "web": "1",
+                "channel": "dubox",
+                "clienttype": "0",
+                "jsToken": js_token,
+                "dp-logid": dp_logid,
+            },
+            headers=api_headers,
+            timeout=10,
+        )
+        info = info_resp.json() if info_resp.status_code == 200 else {}
+        items = list(info.get("list") or []) if info.get("errno") == 0 else []
+
+        # Also attempt /share/list to pick up dlink (works when ndus cookie is active)
+        list_items: List[Dict[str, Any]] = []
+        try:
+            list_resp = sess.get(
+                f"https://{web_host}/share/list",
+                params={
+                    "app_id": "250528",
+                    "web": "1",
+                    "channel": "dubox",
+                    "clienttype": "0",
+                    "jsToken": js_token,
+                    "dp-logid": dp_logid,
+                    "page": "1",
+                    "num": "50",
+                    "by": "name",
+                    "order": "asc",
+                    "site_referer": page_resp.url or referer,
+                    "shorturl": surl.lstrip("1") if surl.startswith("1") and len(surl) > 1 else surl,
+                    "root": "1",
+                },
+                headers=api_headers,
+                timeout=10,
+            )
+            if list_resp.status_code == 200:
+                ldata = list_resp.json()
+                if ldata.get("errno") == 0 and isinstance(ldata.get("list"), list):
+                    list_items = ldata["list"]
+        except Exception:
+            pass
+
+        combined = list_items or items
+        # Walk up to 2 folder levels if root contains only directories
+        depth = 0
+        while combined and not MediaDownloader._pick_primary_cloud_file(combined) and depth < 2:
+            depth += 1
+            dirs = [d for d in combined if str(d.get("isdir", "0")) == "1" and d.get("path")]
+            if not dirs:
+                break
+            sub_items: List[Dict[str, Any]] = []
+            for d in dirs[:3]:
+                try:
+                    sub_r = sess.get(
+                        f"https://{web_host}/share/list",
+                        params={
+                            "app_id": "250528",
+                            "shorturl": surl.lstrip("1") if surl.startswith("1") and len(surl) > 1 else surl,
+                            "dir": d["path"],
+                            "root": "0",
+                            "page": "1",
+                            "num": "50",
+                            "jsToken": js_token,
+                            "dp-logid": dp_logid,
+                        },
+                        headers=api_headers,
+                        timeout=8,
+                    )
+                    if sub_r.status_code == 200:
+                        sd = sub_r.json()
+                        if sd.get("errno") == 0 and isinstance(sd.get("list"), list):
+                            sub_items.extend(sd["list"])
+                except Exception:
+                    pass
+            if sub_items:
+                combined = sub_items
+            else:
+                break
+
+        return info, combined, js_token, dp_logid, page_resp.url or referer
+
+    def _download_terabox_hls(
+        self,
+        sess: Any,
+        web_host: str,
+        share_meta: Dict[str, Any],
+        file_meta: Dict[str, Any],
+        referer: str,
+        user_agent: str,
+        out_path: Path,
+        temp_dir: Path,
+        progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> Optional[Path]:
+        """Download & concatenate TeraBox video segments via cookie-less /share/streaming HLS."""
+        shareid = share_meta.get("shareid")
+        uk = share_meta.get("uk")
+        sign = share_meta.get("sign")
+        timestamp = share_meta.get("timestamp")
+        fs_id = file_meta.get("fs_id")
+        if not (shareid and uk and sign and timestamp and fs_id):
+            return None
+
+        qualities = (
+            "M3U8_AUTO_1080",
+            "M3U8_AUTO_720",
+            "M3U8_AUTO_480",
+            "M3U8_AUTO_360",
+            "M3U8_FLV_264_480",
+            "M3U8_FLV_264_360",
+        )
+        hdrs = {"User-Agent": user_agent, "Referer": referer, "Accept": "*/*"}
+
+        def _query_m3u8(quality: str) -> str:
+            logid = str(random.randint(400_000_000_000_000_000, 999_999_999_999_999_999))
+            qurl = f"https://{web_host}/share/streaming?" + urlencode({
+                "uk": str(uk),
+                "shareid": str(shareid),
+                "type": quality,
+                "fid": str(fs_id),
+                "sign": str(sign),
+                "timestamp": str(timestamp),
+                "jsToken": "",
+                "esl": "1",
+                "isplayer": "1",
+                "ehps": "1",
+                "clienttype": "0",
+                "app_id": "250528",
+                "web": "1",
+                "channel": "dubox",
+                "dp-logid": logid,
+            })
+            r = sess.get(qurl, headers=hdrs, timeout=15)
+            return r.text.strip() if r.status_code == 200 else ""
+
+        working_quality = None
+        first_m3u8 = ""
+        for q in qualities:
+            try:
+                txt = _query_m3u8(q)
+                if txt.startswith("#EXTM3U") and "\nhttp" in txt:
+                    working_quality = q
+                    first_m3u8 = txt
+                    break
+            except Exception:
+                continue
+
+        if not working_quality:
+            return None
+
+        logger.info("TeraBox cookie-less HLS stream unlocked at %s via %s", working_quality, web_host)
+
+        def _parse_chunks(m3u8_text: str) -> Tuple[List[Tuple[int, str, int]], List[str]]:
+            indexed: List[Tuple[int, str, int]] = []
+            raw_segs: List[str] = []
+            for line in m3u8_text.splitlines():
+                seg = line.strip()
+                if not seg or seg.startswith("#"):
+                    continue
+                raw_segs.append(seg)
+                parsed = urlparse(seg)
+                p = parse_qs(parsed.query, keep_blank_values=True)
+                ts_size = int((p.get("ts_size") or ["0"])[0] or 0)
+                idx_m = re.search(r"_(\d+)_ts/", parsed.path)
+                if idx_m and ts_size > 0:
+                    c_idx = int(idx_m.group(1))
+                    flat_q = {k: v[0] for k, v in p.items()}
+                    flat_q["range"] = f"0-{ts_size - 1}"
+                    flat_q["len"] = str(ts_size)
+                    full_url = urlunparse(parsed._replace(query=urlencode(flat_q)))
+                    indexed.append((c_idx, full_url, ts_size))
+            return indexed, raw_segs
+
+        known: Dict[int, Tuple[int, str, int]] = {}
+        init_indexed, init_raw = _parse_chunks(first_m3u8)
+
+        # Standard non-indexed HLS playlist: delegate directly to ffmpeg
+        if not init_indexed and init_raw:
+            m3u8_file = temp_dir / "terabox_stream.m3u8"
+            m3u8_file.write_text(first_m3u8, encoding="utf-8")
+            mp4_out = out_path.with_suffix(".mp4")
+            cmd = [
+                FFMPEG_EXE, "-y", "-protocol_whitelist", "file,http,https,tcp,tls,crypto",
+                "-i", str(m3u8_file), "-c", "copy", "-movflags", "+faststart", str(mp4_out),
+            ]
+            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=600)
+            if mp4_out.exists() and mp4_out.stat().st_size > 1024:
+                return mp4_out
+            return None
+
+        for idx, c_url, sz in init_indexed:
+            known[idx] = (idx, c_url, sz)
+
+        max_idx = max(known) if known else -1
+        req_count = 1
+        no_new_streak = 0
+        fail_streak = 0
+
+        while req_count < 85:
+            is_complete = bool(known) and min(known) <= 1 and len(known) == (max(known) - min(known) + 1)
+            if is_complete and no_new_streak >= max(5, min(10, max_idx + 1)):
+                break
+            budget = min(85, max(24, (max_idx + 1) * 3)) if max_idx >= 0 else 24
+            if req_count >= budget:
+                break
+
+            try:
+                txt = _query_m3u8(working_quality)
+                req_count += 1
+                if txt.startswith("#EXTM3U"):
+                    fail_streak = 0
+                    found_items, _ = _parse_chunks(txt)
+                    added = False
+                    for idx, c_url, sz in found_items:
+                        if idx not in known:
+                            known[idx] = (idx, c_url, sz)
+                            added = True
+                    cur_max = max(known) if known else -1
+                    if cur_max > max_idx:
+                        max_idx = cur_max
+                        no_new_streak = 0
+                    elif not added:
+                        no_new_streak += 1
+                    else:
+                        no_new_streak = 0
+                else:
+                    fail_streak += 1
+            except Exception:
+                fail_streak += 1
+                req_count += 1
+            if fail_streak >= 6:
+                break
+            time.sleep(0.15)
+
+        if not known:
+            return None
+
+        chunks = [known[k] for k in sorted(known)]
+        seg_dir = temp_dir / "_tb_segs"
+        seg_dir.mkdir(parents=True, exist_ok=True)
+        total_expected = sum(sz for _, _, sz in chunks)
+        done_bytes = 0
+        lock = __import__("threading").Lock()
+
+        def _fetch_chunk(item: Tuple[int, str, int]) -> Tuple[int, Path]:
+            nonlocal done_bytes
+            c_idx, c_url, sz = item
+            seg_path = seg_dir / f"chunk_{c_idx:04d}.ts"
+            for attempt in range(3):
+                try:
+                    dl_sess = self._create_cloud_session()
+                    r = dl_sess.get(c_url, headers=hdrs, timeout=90)
+                    if r.status_code in (200, 206) and r.content:
+                        with open(seg_path, "wb") as f:
+                            f.write(r.content)
+                        with lock:
+                            done_bytes += len(r.content)
+                            if progress_callback:
+                                pct = (done_bytes / total_expected * 95.0) if total_expected > 0 else 0
+                                progress_callback({
+                                    "percent": pct,
+                                    "downloaded": done_bytes,
+                                    "total": total_expected,
+                                    "speed": 0,
+                                    "eta": 0,
+                                })
+                        return c_idx, seg_path
+                except Exception:
+                    if attempt < 2:
+                        time.sleep(1.0 * (attempt + 1))
+            raise DownloaderError(f"Failed downloading TeraBox HLS segment {c_idx}")
+
+        with ThreadPoolExecutor(max_workers=min(4, len(chunks))) as pool:
+            seg_results = list(pool.map(_fetch_chunk, chunks))
+
+        concat_txt = seg_dir / "concat.txt"
+        with open(concat_txt, "w", encoding="utf-8") as cf:
+            for _, sp in sorted(seg_results, key=lambda x: x[0]):
+                clean_p = str(sp.resolve()).replace("\\", "/")
+                cf.write(f"file '{clean_p}'\n")
+
+        mp4_out = out_path.with_suffix(".mp4")
+        proc = subprocess.run(
+            [FFMPEG_EXE, "-y", "-f", "concat", "-safe", "0", "-i", str(concat_txt), "-c", "copy", "-movflags", "+faststart", str(mp4_out)],
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+        shutil.rmtree(seg_dir, ignore_errors=True)
+        if proc.returncode != 0 or not mp4_out.exists() or mp4_out.stat().st_size < 1024:
+            logger.warning("TeraBox ffmpeg mux failed (%s): %s", proc.returncode, proc.stderr[-300:])
+            return None
+        return mp4_out
+
+    def _finalize_cloud_download(
+        self,
+        out_path: Path,
+        temp_dir: Path,
+        title: str,
+        platform_label: str,
+        thumb_url: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Classify downloaded cloud file (video/photo/audio/document), enforce upload limit, and build result dict."""
+        ext = out_path.suffix.lower()
+        if ext in VIDEO_EXTS:
+            media_type = "video"
+        elif ext in AUDIO_EXTS:
+            media_type = "audio"
+        elif ext in IMAGE_EXTS:
+            media_type = "photo"
+            sanitized = sanitize_image_file(out_path)
+            if sanitized:
+                out_path = sanitized
+        else:
+            media_type = "document"
+
+        duration = self._get_file_duration(out_path) if media_type in ("video", "audio") else 0
+        out_path, parts, is_comp, is_split, filesize_mb = self._enforce_size_or_split(
+            out_path,
+            temp_dir,
+            duration=duration,
+            media_type=media_type,
+            platform_label=platform_label,
+        )
+        thumb_file = self._extract_video_thumbnail(out_path, temp_dir) if media_type == "video" else None
+
+        return {
+            "type": media_type,
+            "file_path": out_path,
+            "file_paths": parts,
+            "dir_path": temp_dir,
+            "title": title,
+            "uploader": platform_label,
+            "duration": duration,
+            "thumbnail": thumb_url,
+            "thumb_file": thumb_file,
+            "is_compressed": is_comp,
+            "is_split": is_split,
+            "filesize_mb": filesize_mb,
+        }
+
     def _download_terabox(
         self,
         url: str,
@@ -1860,29 +2371,26 @@ class MediaDownloader:
         progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> Dict[str, Any]:
         """
-        Download files/videos from TeraBox and all supported mirror domains:
-        1. Canonicalize HTTP redirects to extract direct shorturl/surl.
-        2. Unified resolver gateways (Cloudflare Worker proxies, diskwala.fun/api/resolve).
-        3. Direct TeraBox share/list API with optional ndus cookie.
-        4. Fallback public resolver APIs and direct HTML scraping.
-        Supports chunked resume-enabled streaming and live progress reporting.
+        Smart Multi-Engine TeraBox Downloader supporting all mirror domains:
+        1. Canonicalize redirects and extract surl variants.
+        2. Direct stateful TeraBox session (/wap/share/filelist + /api/shorturlinfo + /share/list + /share/download).
+        3. Dynamic edge worker gateway (terabox.hnn.workers.dev + tbx-proxy / qtcloud fallbacks).
+        4. Cookie-less HLS Streaming Pipeline (/share/streaming M3U8_AUTO -> TS chunk concat -> MP4) + high-res thumb image fallback.
         """
         if not requests:
             raise DownloaderError("Requests library not available.")
 
-        # Follow fast redirects to unmask canonical sharing link if necessary
+        chrome_ua = (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        )
+        sess = self._create_cloud_session()
+
         try:
-            head_headers = {
-                "User-Agent": (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                    "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
-                ),
-                "Accept": "*/*",
-            }
             test_url = url
             if "terabox.com" in test_url and "terabox.app" not in test_url:
                 test_url = test_url.replace("terabox.com", "www.terabox.app")
-            head_resp = requests.head(test_url, headers=head_headers, allow_redirects=True, timeout=4)
+            head_resp = sess.head(test_url, headers={"User-Agent": chrome_ua, "Accept": "*/*"}, allow_redirects=True, timeout=6)
             if head_resp.url and head_resp.url != url:
                 url = head_resp.url
         except Exception:
@@ -1892,114 +2400,168 @@ class MediaDownloader:
         if not surl:
             raise DownloaderError("Could not extract TeraBox file ID from link.")
 
-        # Prepare both surl with '1' and clean surl for maximum resolver compatibility
         surls_to_try = [surl]
         if surl.startswith("1") and len(surl) > 1:
             surls_to_try.append(surl[1:])
         elif not surl.startswith("1"):
             surls_to_try.append("1" + surl)
 
-        # Check for user-provided TeraBox cookie (ndus)
-        raw_cookie = os.getenv("TERABOX_COOKIE", "").strip() or os.getenv("NDUS", "").strip()
-        ndus_cookie = ""
-        if raw_cookie:
-            if "ndus=" in raw_cookie:
-                ndus_cookie = raw_cookie.split("ndus=")[1].split(";")[0].strip()
-            else:
-                ndus_cookie = raw_cookie
-        elif getattr(config, "COOKIES_FILE", None) and Path(config.COOKIES_FILE).exists():
-            try:
-                with open(config.COOKIES_FILE, "r", encoding="utf-8", errors="ignore") as f:
-                    for line in f:
-                        if "ndus" in line:
-                            if "\t" in line:
-                                parts = line.strip().split("\t")
-                                if len(parts) >= 7 and "ndus" in parts[5]:
-                                    ndus_cookie = parts[6].strip()
-                                    break
-                            elif "ndus=" in line:
-                                ndus_cookie = line.split("ndus=")[1].split(";")[0].split()[0].strip()
-                                break
-            except Exception:
-                pass
-
-        logger.info(f"Extracting TeraBox link for surl={surl} (has_ndus={bool(ndus_cookie)})...")
+        ndus_cookie = self._load_terabox_ndus()
+        logger.info("Extracting TeraBox link for surl=%s (has_ndus=%s)...", surl, bool(ndus_cookie))
 
         headers = {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
-            ),
+            "User-Agent": chrome_ua,
             "Accept": "application/json, text/plain, */*",
             "Accept-Language": "en-US,en;q=0.9",
-            "Referer": "https://www.terabox.app/",
+            "Referer": "https://dm.1024tera.com/",
         }
         if ndus_cookie:
             headers["Cookie"] = f"ndus={ndus_cookie}"
 
-        file_info = None
+        file_info: Optional[Dict[str, Any]] = None
+        hls_candidate: Optional[Tuple[str, Dict[str, Any], Dict[str, Any], str]] = None
+        tera_hosts = ("dm.1024tera.com", "www.1024terabox.com", "www.terabox.app", "www.1024tera.com")
 
-        # Tier 1: Direct Webpage HTML Token Extraction & API (www.terabox.app & www.1024tera.com)
-        for s in surls_to_try:
-            for web_host in ("www.terabox.app", "www.1024tera.com"):
-                try:
-                    web_url = f"https://{web_host}/sharing/link?surl={s}"
-                    s_resp = requests.get(
-                        web_url,
-                        headers={
-                            "User-Agent": headers["User-Agent"],
-                            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                            "Cookie": headers.get("Cookie", ""),
-                        },
-                        timeout=8,
-                        allow_redirects=True,
-                    )
-                    if s_resp.status_code == 200:
-                        html_text = s_resp.text
-                        js_token = None
-                        if 'fn%28%22' in html_text and '%22%29' in html_text:
-                            js_token = html_text.split('fn%28%22')[1].split('%22%29')[0]
-                        elif 'window.jsToken' in html_text:
-                            js_m = re.search(r'jsToken\s*=\s*["\']([^"\']+)["\']', html_text)
-                            if js_m:
-                                js_token = js_m.group(1)
+        # Tier 1: Direct Stateful Session Resolution (/wap/share/filelist + /api/shorturlinfo + /share/list + /share/download)
+        tier1_sessions = [sess]
+        if cffi_requests and not isinstance(sess, requests.Session):
+            tier1_sessions.append(requests.Session())
 
-                        if js_token:
-                            api_headers = dict(headers)
-                            api_headers["Referer"] = web_url
-                            params = {
-                                "app_id": "250528",
-                                "web": "1",
-                                "channel": "dubox",
-                                "clienttype": "0",
-                                "jsToken": js_token,
-                                "page": "1",
-                                "num": "20",
-                                "by": "name",
-                                "order": "asc",
-                                "shorturl": s,
-                                "root": "1",
+        active_hls_sess = sess
+        for cur_sess in tier1_sessions:
+            for web_host in tera_hosts:
+                for s in surls_to_try:
+                    try:
+                        info, items, js_tok, dp_logid, referer = self._terabox_fetch_share_items(
+                            cur_sess, web_host, s, headers, ndus_cookie
+                        )
+                        if not items:
+                            continue
+                        primary = self._pick_primary_cloud_file(items)
+                        if not primary:
+                            continue
+
+                        dlink = primary.get("dlink") or ""
+                        if not dlink and info and info.get("shareid") and info.get("sign"):
+                            try:
+                                dl_hdrs = dict(headers)
+                                dl_hdrs["Referer"] = referer
+                                r_dl = cur_sess.get(
+                                    f"https://{web_host}/share/download",
+                                    params={
+                                        "app_id": "250528",
+                                        "web": "1",
+                                        "channel": "dubox",
+                                        "clienttype": "0",
+                                        "jsToken": js_tok,
+                                        "dp-logid": dp_logid,
+                                        "shareid": info["shareid"],
+                                        "uk": info["uk"],
+                                        "sign": info["sign"],
+                                        "timestamp": info["timestamp"],
+                                        "primaryid": info["shareid"],
+                                        "product": "share",
+                                        "nozip": "0",
+                                        "fid_list": f"[{primary['fs_id']}]",
+                                    },
+                                    headers=dl_hdrs,
+                                    timeout=10,
+                                )
+                                if r_dl.status_code == 200:
+                                    dl_json = r_dl.json()
+                                    if dl_json.get("errno") == 0 and dl_json.get("dlink"):
+                                        dlink = dl_json["dlink"]
+                            except Exception:
+                                pass
+
+                        fname = primary.get("server_filename") or f"terabox_{s}.mp4"
+                        thumb = (primary.get("thumbs") or {}).get("url3") or (primary.get("thumbs") or {}).get("url2")
+                        size_b = int(primary.get("size") or 0)
+
+                        if dlink:
+                            file_info = {
+                                "file_name": fname,
+                                "dlink": dlink,
+                                "size": size_b,
+                                "thumb": thumb,
                             }
-                            r2 = requests.get(f"https://{web_host}/share/list", headers=api_headers, params=params, timeout=10)
-                            if r2.status_code == 200:
-                                data = r2.json()
-                                items = data.get("list") or []
-                                if items and isinstance(items, list):
-                                    first = items[0]
-                                    if first.get("dlink"):
-                                        file_info = {
-                                            "file_name": first.get("server_filename") or f"terabox_{s}.mp4",
-                                            "dlink": first.get("dlink"),
-                                            "size": int(first.get("size", 0)),
-                                            "thumb": (first.get("thumbs") or {}).get("url3"),
-                                        }
-                                        break
-                except Exception as e:
-                    logger.debug("Direct TeraBox web resolution failed on %s for %s: %s", web_host, s, e)
-            if file_info:
+                            break
+
+                        # Preserve cookie-less HLS candidate if video/streamable!
+                        if info and hls_candidate is None:
+                            hls_candidate = (web_host, info, primary, referer)
+                            active_hls_sess = cur_sess
+                    except Exception as e:
+                        logger.debug("Direct TeraBox resolution failed on %s for %s: %s", web_host, s, e)
+                if file_info or hls_candidate:
+                    break
+            if file_info or hls_candidate:
                 break
 
-        # Tier 2: Cloudflare Worker Unified Proxies (mode=resolve)
+        # Tier 2: Dynamic terabox.hnn.workers.dev gateway (TB.base + TB.workers) + backup workers
+        if not file_info:
+            tb_cfg = self._get_terabox_worker_config()
+            tb_base = tb_cfg.get("base") or ""
+            tb_key = tb_cfg.get("key") or ""
+            if tb_base:
+                try:
+                    api_hdrs = {"User-Agent": chrome_ua, "Accept": "application/json"}
+                    if tb_key:
+                        api_hdrs["Authorization"] = f"Bearer {tb_key}"
+                    br = sess.get(
+                        f"{tb_base}/api/browse",
+                        params={"url": url, "dir": "/", "page": 1, "num": 50},
+                        headers=api_hdrs,
+                        timeout=10,
+                    )
+                    if br.status_code == 200:
+                        bdata = br.json()
+                        files = bdata.get("files") or []
+                        # Walk first subdirectory if root only holds directories
+                        if not files and bdata.get("dirs"):
+                            sub_dir = (bdata["dirs"][0] or {}).get("path")
+                            if sub_dir:
+                                br2 = sess.get(
+                                    f"{tb_base}/api/browse",
+                                    params={"url": url, "dir": sub_dir, "page": 1, "num": 50},
+                                    headers=api_hdrs,
+                                    timeout=10,
+                                )
+                                if br2.status_code == 200:
+                                    files = br2.json().get("files") or []
+                        picked = self._pick_primary_cloud_file(files)
+                        if picked and picked.get("fs_id"):
+                            dr = sess.post(
+                                f"{tb_base}/api/download",
+                                json={"url": url, "fs_id": picked["fs_id"], "ua": "default"},
+                                headers={**api_hdrs, "Content-Type": "application/json"},
+                                timeout=14,
+                            )
+                            if dr.status_code == 200:
+                                dj = dr.json()
+                                d_url = dj.get("url")
+                                if d_url and dj.get("ready") is not False:
+                                    # Prefer fast worker proxy if direct CDN rejects, else direct d_url
+                                    workers = tb_cfg.get("workers") or []
+                                    wkey = tb_cfg.get("wkey") or ""
+                                    final_url = d_url
+                                    try:
+                                        hd = sess.head(d_url, headers={"User-Agent": chrome_ua}, allow_redirects=True, timeout=6)
+                                        if hd.status_code >= 400 and workers:
+                                            w_base = workers[0].rstrip("/")
+                                            final_url = f"{w_base}/?url={quote(d_url, safe='')}" + (f"&key={quote(wkey, safe='')}" if wkey else "")
+                                    except Exception:
+                                        pass
+                                    file_info = {
+                                        "file_name": dj.get("filename") or picked.get("server_filename") or f"terabox_{surl}.mp4",
+                                        "dlink": final_url,
+                                        "size": int(picked.get("size") or 0),
+                                        "thumb": None,
+                                    }
+                except Exception as e:
+                    logger.debug("terabox.hnn gateway failed: %s", e)
+
+        # Tier 3: Cloudflare Worker Unified Proxies (tbx-proxy & qtcloud)
         if not file_info:
             proxy_endpoints = []
             for s in surls_to_try:
@@ -2008,85 +2570,92 @@ class MediaDownloader:
 
             for p_url in proxy_endpoints:
                 try:
-                    r = requests.get(p_url, headers=headers, timeout=10)
-                    if r.status_code == 200:
-                        data = r.json()
-                        if isinstance(data, list) and data:
-                            first = data[0]
-                            d = first.get("dlink") or first.get("download_link") or first.get("download_url")
-                            if d:
-                                file_info = {
-                                    "file_name": first.get("server_filename") or first.get("file_name") or "terabox_media.mp4",
-                                    "dlink": d,
-                                    "size": int(first.get("size") or first.get("size_bytes") or 0),
-                                    "thumb": (first.get("thumbs") or {}).get("url3") or first.get("thumbnail"),
-                                }
-                                break
-                        elif isinstance(data, dict):
-                            first = (data.get("list") or [None])[0] or data.get("data") or data
-                            if isinstance(first, dict):
-                                d = first.get("dlink") or first.get("download_link") or first.get("download_url")
-                                if d:
-                                    file_info = {
-                                        "file_name": first.get("server_filename") or first.get("file_name") or "terabox_media.mp4",
-                                        "dlink": d,
-                                        "size": int(first.get("size") or first.get("size_bytes") or 0),
-                                        "thumb": (first.get("thumbs") or {}).get("url3") or first.get("thumbnail"),
-                                    }
-                                    break
+                    r = sess.get(p_url, headers=headers, timeout=10)
+                    if r.status_code != 200:
+                        continue
+                    data = r.json()
+                    candidate_items = []
+                    if isinstance(data, list):
+                        candidate_items = data
+                    elif isinstance(data, dict):
+                        upstream = data.get("upstream") if isinstance(data.get("upstream"), dict) else data
+                        raw_list = upstream.get("list") or data.get("list")
+                        if isinstance(raw_list, list) and raw_list:
+                            candidate_items = raw_list
+                        elif isinstance(data.get("data"), dict):
+                            candidate_items = [data["data"]]
+                        else:
+                            candidate_items = [data]
+                    first = self._pick_primary_cloud_file(candidate_items) or (candidate_items[0] if candidate_items else None)
+                    if isinstance(first, dict):
+                        d = first.get("dlink") or first.get("download_link") or first.get("download_url")
+                        if d:
+                            file_info = {
+                                "file_name": first.get("server_filename") or first.get("file_name") or "terabox_media.mp4",
+                                "dlink": d,
+                                "size": int(first.get("size") or first.get("size_bytes") or 0),
+                                "thumb": (first.get("thumbs") or {}).get("url3") or first.get("thumbnail"),
+                            }
+                            break
                 except Exception as e:
                     logger.debug("Proxy resolution failed for %s: %s", p_url, e)
 
-        # Tier 3: Public Multi-Platform Resolver (diskwala.fun/api/resolve)
-        if not file_info:
-            try:
-                fun_resp = requests.post(
-                    "https://diskwala.fun/api/resolve",
-                    json={"url": url},
-                    headers={
-                        "Content-Type": "application/json",
-                        "User-Agent": headers["User-Agent"],
-                        "Referer": "https://diskwala.fun/",
-                        "Origin": "https://diskwala.fun",
-                        "Accept": "application/json",
-                    },
-                    timeout=12,
-                )
-                if fun_resp.status_code == 200:
-                    data = fun_resp.json()
-                    res = data.get("result") or data.get("data") or {}
-                    d = res.get("downloadUrl") or res.get("watchUrl") or res.get("url") or res.get("dlink")
-                    if d:
-                        file_info = {
-                            "file_name": res.get("title") or res.get("fileName") or f"terabox_{surl}.mp4",
-                            "dlink": d,
-                            "size": int(res.get("size") or res.get("fileSize") or 0),
-                            "thumb": res.get("thumbnail") or res.get("thumb"),
-                        }
-            except Exception as e:
-                logger.debug("Diskwala resolver tier failed for TeraBox: %s", e)
+        # Tier 4: TRUE COOKIE-LESS Streaming HLS Pipeline (/share/streaming M3U8_AUTO -> TS chunks -> MP4)
+        if (not file_info or not file_info.get("dlink")) and hls_candidate:
+            hls_host, hls_info, hls_file, hls_ref = hls_candidate
+            raw_fname = hls_file.get("server_filename") or f"terabox_{surl}.mp4"
+            safe_name = re.sub(r'[\\/*?:"<>|]', "", raw_fname).strip() or f"terabox_{surl}.mp4"
+            out_target = temp_dir / safe_name
 
-        # Tier 4: Direct TeraBox API with app_id=250528
+            # If it's an image file (category 3) with a high-res preview URL, fetch directly
+            if out_target.suffix.lower() in IMAGE_EXTS:
+                thumb_img = (hls_file.get("thumbs") or {}).get("url3")
+                if thumb_img:
+                    try:
+                        dl_headers = {"User-Agent": chrome_ua, "Accept": "*/*", "Referer": hls_ref}
+                        self._stream_download_file(thumb_img, out_target, dl_headers, progress_callback=progress_callback, timeout=30)
+                        return self._finalize_cloud_download(out_target, temp_dir, safe_name, "TeraBox", thumb_img)
+                    except Exception:
+                        pass
+
+            # Stream video chunks via cookie-less HLS pipeline
+            if str(hls_file.get("category", "")) == "1" or out_target.suffix.lower() in VIDEO_EXTS or not out_target.suffix:
+                try:
+                    muxed_path = self._download_terabox_hls(
+                        active_hls_sess,
+                        hls_host,
+                        hls_info,
+                        hls_file,
+                        hls_ref,
+                        chrome_ua,
+                        out_target,
+                        temp_dir,
+                        progress_callback=progress_callback,
+                    )
+                    if muxed_path and muxed_path.exists():
+                        thumb_url = (hls_file.get("thumbs") or {}).get("url3")
+                        return self._finalize_cloud_download(muxed_path, temp_dir, safe_name, "TeraBox", thumb_url)
+                except Exception as e:
+                    logger.warning("TeraBox cookie-less HLS fallback failed: %s", e)
+
+        # Tier 5: Direct Legacy Share API fallback (app_id=250528)
         if not file_info:
-            api_hosts = ["www.terabox.app", "www.1024tera.com"]
-            for host in api_hosts:
+            for host in ("www.terabox.app", "www.1024tera.com"):
                 for s in surls_to_try:
                     try:
                         api_url = f"https://{host}/share/list?app_id=250528&shorturl={s}&root=1"
-                        r = requests.get(api_url, headers=headers, timeout=10)
+                        r = sess.get(api_url, headers=headers, timeout=10)
                         if r.status_code == 200:
                             data = r.json()
-                            items = data.get("list") or []
-                            if items and isinstance(items, list):
-                                first = items[0]
-                                if first.get("dlink"):
-                                    file_info = {
-                                        "file_name": first.get("server_filename") or f"terabox_{s}.mp4",
-                                        "dlink": first.get("dlink"),
-                                        "size": int(first.get("size", 0)),
-                                        "thumb": (first.get("thumbs") or {}).get("url3"),
-                                    }
-                                    break
+                            first = self._pick_primary_cloud_file(data.get("list") or [])
+                            if first and first.get("dlink"):
+                                file_info = {
+                                    "file_name": first.get("server_filename") or f"terabox_{s}.mp4",
+                                    "dlink": first.get("dlink"),
+                                    "size": int(first.get("size", 0)),
+                                    "thumb": (first.get("thumbs") or {}).get("url3"),
+                                }
+                                break
                     except Exception as e:
                         logger.debug("Direct TeraBox API failed on %s for %s: %s", host, s, e)
                 if file_info:
@@ -2095,42 +2664,31 @@ class MediaDownloader:
         if not file_info or not file_info.get("dlink"):
             if not ndus_cookie:
                 raise DownloaderError(
-                    "TeraBox links require an account session cookie (NDUS). "
-                    "TeraBox restricts unauthenticated access with verification challenges.\n\n"
-                    "💡 How to configure TeraBox:\n"
-                    "1. Log in to terabox.com in your browser.\n"
-                    "2. Open Developer Tools (F12) -> Application -> Cookies -> Copy 'ndus'.\n"
-                    "3. Set TERABOX_COOKIE=<your_ndus> in .env or send your cookies.txt with /cookies."
+                    "Unable to extract a downloadable stream for this TeraBox link without an account session cookie (NDUS). "
+                    "TeraBox currently blocks direct dlink generation on non-video archives or captcha-gated shares."
                 )
-            else:
-                raise DownloaderError(
-                    "Unable to resolve TeraBox download link. "
-                    "The provided session cookie may be expired, or the file is private/removed. "
-                    "Please update your cookie using /cookies."
-                )
+            raise DownloaderError(
+                "Unable to resolve TeraBox download link. "
+                "The session cookie may be expired, or the shared file was removed or is private."
+            )
 
         file_name = file_info["file_name"]
         dlink = file_info["dlink"]
-        expected_size = file_info.get("size", 0)
+        expected_size = int(file_info.get("size") or 0)
 
-        # Sanitize filename
         safe_name = re.sub(r'[\\/*?:"<>|]', "", file_name).strip() or f"terabox_{surl}.mp4"
         out_path = temp_dir / safe_name
 
-        # Download stream with progress hooks
         dl_headers = {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
-            ),
+            "User-Agent": chrome_ua,
             "Accept": "*/*",
-            "Referer": "https://www.terabox.app/",
+            "Referer": "https://dm.1024tera.com/",
             "Connection": "keep-alive",
         }
         if ndus_cookie:
             dl_headers["Cookie"] = f"ndus={ndus_cookie}"
 
-        logger.info(f"Downloading TeraBox file '{safe_name}'...")
+        logger.info("Downloading TeraBox file '%s'...", safe_name)
         self._stream_download_file(
             dlink,
             out_path,
@@ -2139,40 +2697,79 @@ class MediaDownloader:
             timeout=60,
             expected_size=expected_size,
         )
+        return self._finalize_cloud_download(out_path, temp_dir, safe_name, "TeraBox", file_info.get("thumb"))
 
-        is_vid = out_path.suffix.lower() in VIDEO_EXTS
-        is_img = out_path.suffix.lower() in IMAGE_EXTS
-        out_path, parts, is_comp, is_split, filesize_mb = self._enforce_size_or_split(
-            out_path,
-            temp_dir,
-            duration=0,
-            media_type="video" if is_vid else ("photo" if is_img else "video"),
-            platform_label="TeraBox",
+    @staticmethod
+    def _extract_diskwala_meta(file_id: str, chrome_ua: str) -> Tuple[Optional[Dict[str, Any]], bool]:
+        """Fetch official metadata from udapi.diskwala.com. Returns (meta_dict, is_not_live)."""
+        if not file_id:
+            return None, False
+        sess = MediaDownloader._create_cloud_session()
+        try:
+            r = sess.post(
+                "https://udapi.diskwala.com/api/v1/file/temp_info",
+                json={"id": file_id},
+                headers={
+                    "User-Agent": chrome_ua,
+                    "Accept": "application/json, text/plain, */*",
+                    "Content-Type": "application/json",
+                    "Origin": "https://diskwala.com",
+                    "Referer": f"https://diskwala.com/app/{file_id}",
+                },
+                timeout=8,
+            )
+            if r.status_code == 404 or "not live" in (r.text or "").lower():
+                return None, True
+            if r.status_code == 200:
+                j = r.json()
+                finfo = j.get("fileInfo") or {}
+                upl = j.get("uploader") or {}
+                if finfo:
+                    return {
+                        "name": finfo.get("name"),
+                        "size": int(finfo.get("size") or 0),
+                        "extension": (finfo.get("extension") or "").lstrip("."),
+                        "mime": finfo.get("type") or "",
+                        "thumb": upl.get("p_p") or finfo.get("thumbnail"),
+                    }, False
+        except Exception as e:
+            logger.debug("udapi.diskwala.com metadata check failed: %s", e)
+
+        # Fallback metadata from diskwala-videodownloader.com cache/oracle
+        try:
+            r2 = sess.get(f"https://diskwala-videodownloader.com/api/resolve/{file_id}", timeout=8)
+            if r2.status_code == 200:
+                j2 = r2.json()
+                return {
+                    "name": j2.get("title"),
+                    "size": int(j2.get("size") or 0),
+                    "extension": (j2.get("extension") or "").lstrip("."),
+                    "mime": j2.get("mime") or "",
+                    "thumb": j2.get("thumbnail"),
+                    "stream_url": j2.get("stream_url"),
+                    "download_url": j2.get("download_url"),
+                }, False
+        except Exception:
+            pass
+        return None, False
+
+    @staticmethod
+    def _extract_dl_from_diskwala_payload(data: Any) -> str:
+        """Extract download/stream URL from heterogeneous DiskWala JSON schemas."""
+        if not isinstance(data, dict):
+            return ""
+        url_keys = (
+            "download_url", "downloadUrl", "video_url", "videoUrl",
+            "stream_url", "streamUrl", "direct_url", "directUrl",
+            "watchUrl", "url", "dlink",
         )
-
-        # Extract crisp thumbnail and duration for video
-        thumb_file = None
-        duration = 0
-        if is_vid:
-            thumb_file = self._extract_video_thumbnail(out_path, temp_dir)
-            duration = self._get_file_duration(out_path)
-
-        out_type = "video" if is_vid else ("photo" if is_img else "video")
-
-        return {
-            "type": out_type,
-            "file_path": out_path,
-            "file_paths": parts,
-            "dir_path": temp_dir,
-            "title": safe_name,
-            "uploader": "TeraBox",
-            "duration": duration,
-            "thumbnail": file_info.get("thumb"),
-            "thumb_file": thumb_file,
-            "is_compressed": is_comp,
-            "is_split": is_split,
-            "filesize_mb": filesize_mb,
-        }
+        for container in (data, data.get("fileInfo"), data.get("data"), data.get("result")):
+            if isinstance(container, dict):
+                for k in url_keys:
+                    val = container.get(k)
+                    if isinstance(val, str) and val.strip():
+                        return val.strip()
+        return ""
 
     def _download_diskwala(
         self,
@@ -2181,236 +2778,241 @@ class MediaDownloader:
         progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> Dict[str, Any]:
         """
-        Download files/videos from DiskWala (diskwala.com, diskwala.fun):
-        1. Custom API endpoint if configured (DISKWALA_API_URL / DISKWALA_API_KEY).
-        2. Direct resolution gateway (https://diskwala.fun/api/resolve).
-        3. Web metadata & direct CDN scraping.
-        Supports chunked resume-enabled streaming and live progress reporting.
+        Smart Multi-Tier DiskWala Downloader (diskwala.com, diskwala.fun):
+        1. Canonicalize /c/<code> & /app/<id> links and query official udapi.diskwala.com metadata + liveness check.
+        2. Configured private resolver (DISKWALA_API_URL / DISKWALA_PROXY_URL + DISKWALA_API_KEY) with fileInfo schema support.
+        3. Public gateways (diskwala-videodownloader, thediskwala, playdiskwala, diskwala.fun) with relative /api/stream resolution.
+        4. Direct page HTML / HLS (.m3u8) / S3 CDN extraction.
         """
         if not requests:
             raise DownloaderError("Requests library not available.")
 
+        chrome_ua = (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        )
+        sess = self._create_cloud_session()
+
         file_id = extract_diskwala_id(url)
-        logger.info(f"Extracting DiskWala file for id='{file_id}' (url={url})...")
+        canonical_url = f"https://www.diskwala.com/app/{file_id}" if (file_id and "/app/" in url) else url
+        logger.info("Extracting DiskWala file for id='%s' (url=%s)...", file_id, url)
 
         headers = {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
-            ),
+            "User-Agent": chrome_ua,
             "Accept": "application/json, text/plain, */*",
             "Referer": "https://diskwala.com/",
             "Origin": "https://diskwala.com",
         }
 
-        file_info = None
+        # Pre-flight metadata & 404 dead-link guard
+        meta, is_not_live = self._extract_diskwala_meta(file_id, chrome_ua)
+        if is_not_live:
+            raise DownloaderError("This DiskWala file does not exist or has been removed.")
 
-        # Tier 1: Configured Custom API (e.g. diskwaladevapi or private resolver)
-        api_url = getattr(config, "DISKWALA_API_URL", "").strip()
+        file_info: Optional[Dict[str, Any]] = None
+
+        # Pre-populate from resolver cache if it already contains stream/download URL
+        if meta and (meta.get("download_url") or meta.get("stream_url")):
+            d_prefill = meta.get("download_url") or meta.get("stream_url")
+            file_info = {
+                "file_name": meta.get("name") or f"diskwala_{file_id}.mp4",
+                "dlink": d_prefill,
+                "size": meta.get("size") or 0,
+                "thumb": meta.get("thumb"),
+                "ext": meta.get("extension") or "",
+            }
+
+        # Tier 1: Configured Custom API (DISKWALA_API_URL / DISKWALA_PROXY_URL + DISKWALA_API_KEY)
+        api_url = (
+            getattr(config, "DISKWALA_API_URL", "").strip()
+            or os.getenv("DISKWALA_PROXY_URL", "").strip()
+        )
         api_key = getattr(config, "DISKWALA_API_KEY", "").strip()
-        if api_url:
+        if not file_info and api_url:
             try:
                 custom_headers = dict(headers)
                 if api_key:
                     custom_headers["x-api-key"] = api_key
                     custom_headers["Authorization"] = f"Bearer {api_key}"
-                r = requests.post(api_url, json={"url": url, "id": file_id}, headers=custom_headers, timeout=20)
+                r = sess.post(api_url, json={"url": canonical_url, "id": file_id}, headers=custom_headers, timeout=25)
+                if r.status_code in (404, 405):
+                    r = sess.get(api_url, params={"url": canonical_url, "id": file_id}, headers=custom_headers, timeout=25)
                 if r.status_code == 200:
                     data = r.json()
-                    dl = data.get("download_url") or data.get("downloadUrl") or data.get("url") or data.get("dlink")
+                    dl = self._extract_dl_from_diskwala_payload(data)
                     if dl:
+                        f_node = data.get("fileInfo") if isinstance(data.get("fileInfo"), dict) else data
                         file_info = {
-                            "file_name": data.get("file_name") or data.get("title") or f"diskwala_{file_id}.mp4",
+                            "file_name": f_node.get("name") or f_node.get("file_name") or data.get("title") or (meta or {}).get("name") or f"diskwala_{file_id}.mp4",
                             "dlink": dl,
-                            "size": int(data.get("size") or data.get("file_size") or 0),
-                            "thumb": data.get("thumbnail") or data.get("thumb"),
+                            "size": int(f_node.get("size") or data.get("file_size") or (meta or {}).get("size") or 0),
+                            "thumb": data.get("thumbnail") or data.get("thumb") or (meta or {}).get("thumb"),
+                            "ext": (f_node.get("extension") or (meta or {}).get("extension") or "").lstrip("."),
                         }
             except Exception as e:
-                logger.debug(f"Custom DiskWala API failed: {e}")
+                logger.debug("Custom DiskWala API failed: %s", e)
 
-        # Tier 2: Public Resolver Gateways (thediskwala.com & playdiskwala.in)
+        # Tier 2: Public Gateways (diskwala-videodownloader, thediskwala, playdiskwala)
         if not file_info:
-            encoded_url = quote(url, safe="")
-            free_endpoints = [
+            encoded_url = quote(canonical_url, safe="")
+            endpoints = [
                 f"https://thediskwala.com/api/diskwala-free?url={encoded_url}",
+                f"https://thediskwala.com/api/diskwala?url={encoded_url}",
                 f"https://playdiskwala.in/api/diskwala-free?url={encoded_url}",
+                f"https://playdiskwala.in/api/diskwala?url={encoded_url}",
             ]
-            for ep in free_endpoints:
+            if file_id:
+                endpoints.insert(0, f"https://diskwala-videodownloader.com/api/download/{file_id}")
+                endpoints.insert(1, f"https://diskwala-videodownloader.com/api/stream/{file_id}")
+
+            for ep in endpoints:
+                parsed_ep = urlparse(ep)
+                ep_origin = f"{parsed_ep.scheme}://{parsed_ep.netloc}"
                 try:
-                    ref_host = "https://thediskwala.com/" if "thediskwala" in ep else "https://playdiskwala.in/"
-                    r = requests.get(
+                    r = sess.get(
                         ep,
                         headers={
-                            "User-Agent": (
-                                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                                "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
-                            ),
-                            "Referer": ref_host,
+                            "User-Agent": chrome_ua,
+                            "Referer": ep_origin + "/",
                             "Accept": "application/json, text/plain, */*",
                         },
-                        timeout=12,
+                        timeout=8,
                     )
                     if r.status_code == 200:
                         data = r.json()
-                        dl = (
-                            data.get("downloadUrl")
-                            or data.get("download_url")
-                            or data.get("videoUrl")
-                            or data.get("video_url")
-                            or data.get("streamUrl")
-                            or data.get("url")
-                            or data.get("dlink")
-                        )
+                        dl = self._extract_dl_from_diskwala_payload(data)
                         if dl:
+                            if dl.startswith("/"):
+                                dl = urljoin(ep_origin, dl)
+                                if "/api/stream" in dl and "download=" not in dl:
+                                    dl += ("&" if "?" in dl else "?") + "download=1"
                             file_info = {
-                                "file_name": data.get("title") or data.get("file_name") or f"diskwala_{file_id}.mp4",
+                                "file_name": data.get("title") or data.get("file_name") or (meta or {}).get("name") or f"diskwala_{file_id}.mp4",
                                 "dlink": dl,
-                                "size": int(data.get("size") or data.get("file_size") or 0),
-                                "thumb": data.get("thumbnail") or data.get("thumb"),
+                                "size": int(data.get("size") or data.get("file_size") or (meta or {}).get("size") or 0),
+                                "thumb": data.get("thumbnail") or data.get("thumb") or (meta or {}).get("thumb"),
+                                "ext": (meta or {}).get("extension") or "",
                             }
                             break
                 except Exception as e:
-                    logger.debug(f"Free DiskWala resolver {ep} failed: {e}")
+                    logger.debug("Public DiskWala gateway %s failed: %s", ep, e)
 
         # Tier 3: Upstream Multi-Platform Resolver (diskwala.fun/api/resolve)
         if not file_info:
             try:
-                fun_resp = requests.post(
+                fun_resp = sess.post(
                     "https://diskwala.fun/api/resolve",
-                    json={"url": url},
+                    json={"url": canonical_url},
                     headers={
                         "Content-Type": "application/json",
-                        "User-Agent": (
-                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                            "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
-                        ),
+                        "User-Agent": chrome_ua,
                         "Referer": "https://diskwala.fun/",
                         "Origin": "https://diskwala.fun",
                         "Accept": "application/json",
                     },
-                    timeout=15,
+                    timeout=8,
                 )
                 if fun_resp.status_code == 200:
                     data = fun_resp.json()
+                    dl = self._extract_dl_from_diskwala_payload(data)
                     res = data.get("result") or data.get("data") or {}
-                    dlink = res.get("downloadUrl") or res.get("watchUrl") or res.get("url") or res.get("dlink")
-                    if dlink:
+                    if dl:
                         file_info = {
-                            "file_name": res.get("title") or res.get("fileName") or f"diskwala_{file_id}.mp4",
-                            "dlink": dlink,
-                            "size": int(res.get("size") or res.get("fileSize") or 0),
-                            "thumb": res.get("thumbnail") or res.get("thumb"),
+                            "file_name": res.get("title") or res.get("fileName") or (meta or {}).get("name") or f"diskwala_{file_id}.mp4",
+                            "dlink": dl,
+                            "size": int(res.get("size") or res.get("fileSize") or (meta or {}).get("size") or 0),
+                            "thumb": res.get("thumbnail") or res.get("thumb") or (meta or {}).get("thumb"),
+                            "ext": (meta or {}).get("extension") or "",
                         }
             except Exception as e:
-                logger.debug(f"DiskWala fun resolver failed: {e}")
+                logger.debug("DiskWala fun resolver failed: %s", e)
 
-        # Tier 4: Direct Webpage HTML Token / og:video Scraping
+        # Tier 4: Direct Webpage HTML / CDN / HLS Scraping
         if not file_info:
-            try:
-                candidate_urls = [url]
-                if file_id:
-                    candidate_urls.extend([
-                        f"https://diskwala.com/app/{file_id}",
-                        f"https://diskwala.fun/s/{file_id}",
-                        f"https://www.diskwala.com/s/{file_id}",
-                    ])
-                for c_url in candidate_urls:
-                    try:
-                        r = requests.get(c_url, headers=headers, timeout=12, allow_redirects=True)
-                        if r.status_code == 200:
-                            html_text = r.text
-                            v_match = re.search(r'property="og:video(?::secure_url)?"\s+content="([^"]+)"', html_text, re.I)
-                            if not v_match:
-                                v_match = re.search(r'content="([^"]+)"\s+property="og:video(?::secure_url)?"', html_text, re.I)
-                            if not v_match:
-                                v_match = re.search(r'(?:source\s+src|video\s+src)="([^"]+)"', html_text, re.I)
-
-                            title_m = re.search(r'property="og:title"\s+content="([^"]+)"', html_text, re.I)
-                            title = title_m.group(1).strip() if title_m else f"diskwala_{file_id}.mp4"
-
-                            if v_match:
-                                file_info = {
-                                    "file_name": title,
-                                    "dlink": v_match.group(1),
-                                    "size": 0,
-                                    "thumb": None,
-                                }
-                                break
-                    except Exception:
-                        pass
-            except Exception as e:
-                logger.debug(f"Direct HTML scraping for DiskWala failed: {e}")
+            candidate_urls = [canonical_url]
+            if file_id:
+                candidate_urls.extend([
+                    f"https://www.diskwala.com/app/{file_id}",
+                    f"https://diskwala.fun/s/{file_id}",
+                ])
+            for c_url in candidate_urls:
+                try:
+                    r = sess.get(c_url, headers=headers, timeout=8, allow_redirects=True)
+                    if r.status_code != 200:
+                        continue
+                    html_text = r.text
+                    v_match = (
+                        re.search(r'property="og:video(?::secure_url)?"\s+content="([^"]+)"', html_text, re.I)
+                        or re.search(r'content="([^"]+)"\s+property="og:video(?::secure_url)?"', html_text, re.I)
+                        or re.search(r'(?:source\s+src|video\s+src)="([^"]+)"', html_text, re.I)
+                        or re.search(r'(https?://[^\s"\'<>]+\.(?:m3u8|mp4|mkv)(?:\?[^\s"\'<>]*)?)', html_text, re.I)
+                    )
+                    if v_match:
+                        title_m = re.search(r'property="og:title"\s+content="([^"]+)"', html_text, re.I)
+                        title = (title_m.group(1).strip() if title_m else "") or (meta or {}).get("name") or f"diskwala_{file_id}.mp4"
+                        file_info = {
+                            "file_name": title,
+                            "dlink": v_match.group(1),
+                            "size": (meta or {}).get("size") or 0,
+                            "thumb": (meta or {}).get("thumb"),
+                            "ext": (meta or {}).get("extension") or "",
+                        }
+                        break
+                except Exception:
+                    pass
 
         if not file_info or not file_info.get("dlink"):
+            meta_hint = ""
+            if meta and meta.get("name"):
+                mb_sz = (meta.get("size") or 0) / (1024 * 1024)
+                meta_hint = f" Found file '{meta['name']}' ({mb_sz:.1f} MB), but"
+            else:
+                meta_hint = " DiskWala"
             raise DownloaderError(
-                "Unable to resolve DiskWala link. DiskWala links are protected by AppiCrypt DRM verification. "
-                "To enable automated DiskWala downloads, configure a private resolver in .env (DISKWALA_API_URL and DISKWALA_API_KEY) "
-                "or upload an active cookies.txt via /cookies."
+                f"Unable to download DiskWala link.{meta_hint} upstream media streams are protected by AppiCrypt DRM verification. "
+                "DiskWala links are protected until public gateways or a private resolver API are active."
             )
 
         file_name = file_info["file_name"]
         dlink = file_info["dlink"]
-        expected_size = file_info.get("size", 0)
+        expected_size = int(file_info.get("size") or 0)
+        known_ext = (file_info.get("ext") or "").strip().lstrip(".")
 
-        # Sanitize filename
         safe_name = re.sub(r'[\\/*?:"<>|]', "", file_name).strip() or f"diskwala_{file_id}.mp4"
-        if not any(safe_name.lower().endswith(ext) for ext in VIDEO_EXTS | IMAGE_EXTS):
-            safe_name += ".mp4"
+        if not Path(safe_name).suffix:
+            safe_name += f".{known_ext}" if known_ext else ".mp4"
         out_path = temp_dir / safe_name
 
         dl_headers = {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
-            ),
+            "User-Agent": chrome_ua,
             "Accept": "*/*",
             "Referer": "https://diskwala.com/",
             "Connection": "keep-alive",
         }
 
-        logger.info(f"Downloading DiskWala file '{safe_name}'...")
-        self._stream_download_file(
-            dlink,
-            out_path,
-            dl_headers,
-            progress_callback=progress_callback,
-            timeout=60,
-            expected_size=expected_size,
-        )
+        logger.info("Downloading DiskWala file '%s'...", safe_name)
+        parsed_dl = urlparse(dlink)
+        if ".m3u8" in parsed_dl.path.lower() or ".m3u8" in parsed_dl.query.lower():
+            mp4_out = out_path.with_suffix(".mp4")
+            subprocess.run(
+                [FFMPEG_EXE, "-y", "-headers", "Referer: https://diskwala.com/\r\n", "-i", dlink, "-c", "copy", "-movflags", "+faststart", str(mp4_out)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=True,
+                timeout=600,
+            )
+            out_path = mp4_out
+        else:
+            self._stream_download_file(
+                dlink,
+                out_path,
+                dl_headers,
+                progress_callback=progress_callback,
+                timeout=60,
+                expected_size=expected_size,
+            )
 
-        is_vid = out_path.suffix.lower() in VIDEO_EXTS
-        is_img = out_path.suffix.lower() in IMAGE_EXTS
-        out_path, parts, is_comp, is_split, filesize_mb = self._enforce_size_or_split(
-            out_path,
-            temp_dir,
-            duration=0,
-            media_type="video" if is_vid else ("photo" if is_img else "video"),
-            platform_label="DiskWala",
-        )
-
-        # Extract crisp thumbnail and duration for video
-        thumb_file = None
-        duration = 0
-        if is_vid:
-            thumb_file = self._extract_video_thumbnail(out_path, temp_dir)
-            duration = self._get_file_duration(out_path)
-
-        out_type = "video" if is_vid else ("photo" if is_img else "video")
-
-        return {
-            "type": out_type,
-            "file_path": out_path,
-            "file_paths": parts,
-            "dir_path": temp_dir,
-            "title": safe_name,
-            "uploader": "DiskWala",
-            "duration": duration,
-            "thumbnail": file_info.get("thumb"),
-            "thumb_file": thumb_file,
-            "is_compressed": is_comp,
-            "is_split": is_split,
-            "filesize_mb": filesize_mb,
-        }
+        return self._finalize_cloud_download(out_path, temp_dir, safe_name, "DiskWala", file_info.get("thumb"))
 
     def _download_tiktok(
         self,
