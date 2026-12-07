@@ -1,3 +1,4 @@
+import html
 import json
 import sqlite3
 import threading
@@ -346,13 +347,14 @@ def format_admin_dashboard() -> str:
     if summary["platforms"]:
         for plat, count in summary["platforms"][:7]:
             pct = (count / total_downloads * 100) if total_downloads > 0 else 0
-            plat_lines.append(f"• <b>{plat}:</b> {count:,} (<i>{pct:.1f}%</i>)")
+            plat_lines.append(f"• <b>{html.escape(str(plat))}:</b> {count:,} (<i>{pct:.1f}%</i>)")
     plat_text = "\n".join(plat_lines) if plat_lines else "<i>No downloads recorded yet.</i>"
 
     mt = summary["media_types"]
     vid_c = mt.get("video", 0)
     aud_c = mt.get("audio", 0)
     pho_c = mt.get("photo", 0) + mt.get("album", 0)
+    prof_c = mt.get("profile", 0)
     doc_c = mt.get("document", 0)
     art_c = mt.get("article", 0)
 
@@ -361,6 +363,8 @@ def format_admin_dashboard() -> str:
         f"• 🎵 <b>MP3 Audio:</b> {aud_c:,}",
         f"• 📸 <b>Photos / Carousels:</b> {pho_c:,}",
     ]
+    if prof_c > 0:
+        format_lines.append(f"• 👤 <b>Profile Avatars:</b> {prof_c:,}")
     if doc_c > 0:
         format_lines.append(f"• 📦 <b>Documents / Files:</b> {doc_c:,}")
     if art_c > 0:
@@ -372,7 +376,7 @@ def format_admin_dashboard() -> str:
         uname = f"@{u['username']}" if u.get("username") else (u.get("first_name") or f"ID:{u.get('id')}")
         dls = u.get("downloads", 0)
         time_ago = _time_ago(u.get("last_seen", ""))
-        recent_lines.append(f"{idx}. <b>{uname}</b> — {dls} dls ({time_ago})")
+        recent_lines.append(f"{idx}. <b>{html.escape(str(uname))}</b> — {dls} dls ({time_ago})")
     recent_text = "\n".join(recent_lines) if recent_lines else "<i>No users yet.</i>"
 
     return (

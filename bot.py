@@ -1,6 +1,7 @@
 import os
 import sys
 import html
+import json
 import time
 import uuid
 import atexit
@@ -11,7 +12,7 @@ import threading
 from urllib.parse import urlparse
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Tuple
 from telegram import (
     Update,
     InputMediaPhoto,
@@ -19,6 +20,7 @@ from telegram import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     BotCommand,
+    BotCommandScopeChat,
 )
 from telegram.constants import ChatAction, ParseMode
 from telegram.ext import (
@@ -123,6 +125,11 @@ def cancel_user_tasks(user_id: int) -> int:
     return cancelled
 
 
+def _stop_button_markup() -> InlineKeyboardMarkup:
+    """Inline single-tap stop button attached to active download status messages."""
+    return InlineKeyboardMarkup([[InlineKeyboardButton("🛑 Stop Download", callback_data="stop_active")]])
+
+
 class ProgressTracker:
     """Handles rate-limited message editing for live download progress."""
 
@@ -135,7 +142,7 @@ class ProgressTracker:
 
     def on_progress(self, data: Dict[str, Any]):
         now = time.time()
-        percent = data.get("percent", 0)
+        percent = data.get("percent", 0) or 0
 
         # Update at most once every 1.6s to avoid Telegram rate limits
         if now - self.last_update_time < 1.6:
@@ -153,17 +160,23 @@ class ProgressTracker:
         total_mb = (data.get("total", 0) or 0) / (1024 * 1024)
         eta = data.get("eta", 0) or 0
 
-        text = (
-            f"⏳ <b>Downloading from {html.escape(self.platform)}...</b>\n\n"
-            f"<code>{html.escape(bar)}</code>\n"
-            f"⚡ <b>Speed:</b> {speed_mb:.1f} MB/s\n"
-            f"📦 <b>Size:</b> {dl_mb:.1f} MB / {total_mb:.1f} MB\n"
-            f"⏱️ <b>ETA:</b> {int(eta)}s"
-        )
+        size_str = f"{dl_mb:.1f} MB / {total_mb:.1f} MB" if total_mb > 0 else f"{dl_mb:.1f} MB"
+        lines = [
+            f"⏳ <b>Downloading from {html.escape(self.platform)}...</b>\n",
+            f"<code>{html.escape(bar)}</code>",
+            f"⚡ <b>Speed:</b> {speed_mb:.1f} MB/s" if speed > 0 else "⚡ <b>Status:</b> Streaming...",
+            f"📦 <b>Size:</b> {size_str}",
+        ]
+        if eta > 0:
+            eta_str = format_duration(eta) or f"{int(eta)}s"
+            lines.append(f"⏱️ <b>ETA:</b> {eta_str}")
+
+        text = "\n".join(lines)
+        markup = _stop_button_markup()
 
         async def _edit():
             try:
-                await self.message.edit_text(text, parse_mode=ParseMode.HTML)
+                await self.message.edit_text(text, reply_markup=markup, parse_mode=ParseMode.HTML)
             except Exception:
                 pass
 
@@ -239,52 +252,108 @@ async def check_user_auth(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     return await require_channel_membership(update, context)
 
 
-async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /start command with rich greeting, command directory, and quick buttons."""
-    if not await check_user_auth(update, context):
-        return
-
-    user = update.effective_user
-    bot_username = context.bot.username if (context.bot and context.bot.username) else ""
+def _build_start_view(user, bot_username: str = "") -> Tuple[str, InlineKeyboardMarkup]:
+    """Build rich /start greeting card and interactive navigation buttons."""
     add_group_url = f"https://t.me/{bot_username}?startgroup=true" if bot_username else None
+    active_max = config.get_max_upload_mb()
+    mode_tag = "🚀 2,000 MB Local Bot API" if active_max >= 1000 else "☁️ Cloud API (Auto-Split Active)"
+    first_name = html.escape(getattr(user, "first_name", None) or "there")
 
     welcome_text = (
-        f"👋 <b>Hello, {html.escape(user.first_name)}!</b>\n\n"
-        f"Welcome to <b>Universal Media Downloader</b> 📥\n"
-        f"Download videos, photos, carousels & audio in <b>full original quality</b> from "
-        f"<b>Instagram, YouTube, TikTok, X (Twitter), TeraBox, DiskWala, Pinterest, Reddit</b> & 1,000+ sites.\n\n"
-        f"👥 <b>Works in Group Chats!</b>\n"
-        f"Add me to any group chat and I'll automatically download and send every media link shared by members!\n\n"
-        f"📌 <b>Quick Commands:</b>\n"
-        f"• <b>Paste any link</b> — Auto-download media in original quality\n"
-        f"• <code>/pfp &lt;user or link&gt;</code> — Download HD profile pictures & avatars\n"
-        f"• <code>/mp3 &lt;link&gt;</code> — Extract 192kbps audio with cover art\n"
-        f"• <code>/stop</code> — Stop active downloads & clear sessions\n"
-        f"• <code>/ping</code> — Check server latency & operational status\n"
-        f"• <code>/stats</code> — View user analytics & download count\n"
-        f"• <code>/help</code> — Full guide & instructions\n"
-        f"• <code>/admin</code> — Contact developer ({config.ADMIN_USERNAME})\n\n"
-        f"💬 <b>Community discussion:</b> <a href=\"https://t.me/BootScreenCommunity\">Join @BootScreenCommunity</a>\n\n"
-        f"👑 <b>Developer:</b> <a href=\"{config.ADMIN_LINK}\">{config.ADMIN_USERNAME}</a>"
+        f"👋 <b>Hello, {first_name}!</b>\n\n"
+        f"Welcome to <b>Universal Media Downloader</b> <code>v{config.BOT_VERSION}</code> ⚡\n"
+        "Download videos, audio, 50-item carousels, documents, and HD avatars in <b>100% original quality</b> from "
+        "<b>YouTube, Instagram, TikTok, X (Twitter), Reddit, Threads, TeraBox, DiskWala, Pinterest, GitHub</b> & 1,000+ sites.\n\n"
+        f"⚙️ <b>Engine Mode:</b> <code>{mode_tag}</code>\n"
+        "👥 <b>Group Ready:</b> Add me to any group chat or reply with <code>/dl</code>, <code>/mp3</code>, or <code>/pfp</code>!\n\n"
+        "📌 <b>Quick Commands:</b>\n"
+        "• <b>Send any link(s)</b> — Instant original-quality download (up to 3 links/msg)\n"
+        "• <code>/dl [720|1080] &lt;link&gt;</code> — Download via command or specific resolution\n"
+        "• <code>/mp3 &lt;link&gt;</code> — Extract 192 kbps MP3 with album artwork\n"
+        "• <code>/pfp &lt;user or link&gt;</code> — Full-resolution profile avatar across 8+ platforms\n"
+        "• <code>/stop</code> — Cancel active downloads & clear sessions\n"
+        "• <code>/server</code> • <code>/stats</code> • <code>/ping</code> • <code>/help</code>\n\n"
+        f"💬 <b>Community:</b> <a href=\"https://t.me/BootScreenCommunity\">@BootScreenCommunity</a> • "
+        f"👑 <b>Dev:</b> <a href=\"{config.ADMIN_LINK}\">{config.ADMIN_USERNAME}</a>"
     )
 
     keyboard = []
     if add_group_url:
         keyboard.append([InlineKeyboardButton("➕ Add Me to Your Group", url=add_group_url)])
-
-    keyboard.extend([
-        [
-            InlineKeyboardButton("📖 User Guide & Help", callback_data="open_help"),
-            InlineKeyboardButton("💬 Contact Admin", callback_data="open_admin"),
-        ],
+    keyboard.append([
+        InlineKeyboardButton("📖 User Guide", callback_data="open_help"),
+        InlineKeyboardButton("🚀 Server & Limits", callback_data="open_server"),
     ])
+    keyboard.append([
+        InlineKeyboardButton("📊 Live Stats", callback_data="refresh_stats"),
+        InlineKeyboardButton("💬 Contact Admin", callback_data="open_admin"),
+    ])
+    return welcome_text, InlineKeyboardMarkup(keyboard)
+
+
+async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /start command with rich greeting, command directory, and quick buttons."""
+    if not await check_user_auth(update, context):
+        return
+
+    bot_username = context.bot.username if (context.bot and context.bot.username) else ""
+    welcome_text, reply_markup = _build_start_view(update.effective_user, bot_username)
 
     await update.effective_message.reply_text(
         welcome_text,
-        reply_markup=InlineKeyboardMarkup(keyboard),
+        reply_markup=reply_markup,
         parse_mode=ParseMode.HTML,
         disable_web_page_preview=True,
     )
+
+
+def _build_help_view(user) -> Tuple[str, InlineKeyboardMarkup]:
+    """Build full User Manual card and inline navigation keyboard."""
+    is_adm = config.is_admin(user)
+    admin_section = ""
+    if is_adm:
+        admin_section = (
+            "\n👑 <b>Admin Commands:</b>\n"
+            "• <code>/changelog</code> — Latest release notes & broadcast draft\n"
+            "• <code>/cookies</code> — Cookie diagnostics, paste upload, or <code>clear</code>\n"
+            "• <code>/clean</code> — Purge leftover temp folders in <code>downloads/</code>\n"
+            "• <code>/broadcast &lt;msg&gt;</code> — Send announcement to all bot users\n"
+            "• <i>Send cookies.txt / cookies.json directly in chat to update</i>\n"
+        )
+
+    help_text = (
+        "📖 <b>Universal Downloader — User Manual</b>\n"
+        "━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
+        "📥 <b>Instant Downloading:</b>\n"
+        "• Paste up to <b>3 public links</b> per message (or forward media with a link in its caption).\n"
+        "• Use <code>/dl [360|480|720|1080] &lt;link&gt;</code> to pick a target resolution or invoke in privacy-mode groups.\n"
+        "• <i>Pro Tip: Reply to any shared link message with <code>/dl</code>, <code>/mp3</code>, or <code>/pfp</code>!</i>\n\n"
+        "✂️ <b>Zero Size Ceilings:</b>\n"
+        "• Oversized videos, MP3s, archives/ZIPs, and up to <b>50-item carousels</b> are automatically split or batched instead of failing.\n\n"
+        "📌 <b>All Commands:</b>\n"
+        "• <code>/start</code> — Welcome hub & quick menu\n"
+        "• <code>/dl [res] &lt;url&gt;</code> — Download link (supports groups & resolution cap)\n"
+        "• <code>/mp3 &lt;url&gt;</code> — Extract 192k MP3 audio + cover art\n"
+        "• <code>/pfp &lt;user|url&gt;</code> — Download HD profile picture / avatar\n"
+        "• <code>/stop</code> — Cancel active downloads & clear sessions\n"
+        "• <code>/ping</code> — Check latency, uptime & concurrency slots\n"
+        "• <code>/server</code> — Inspect 2 GB Local Bot API / Cloud API mode\n"
+        "• <code>/stats</code> — View download analytics\n"
+        "• <code>/about</code> — Architecture & version info\n"
+        "• <code>/admin</code> — Developer contact & support\n"
+        f"{admin_section}\n"
+        f"💬 <b>Community:</b> <a href=\"https://t.me/BootScreenCommunity\">@BootScreenCommunity</a> • "
+        f"👑 <b>Dev:</b> <a href=\"{config.ADMIN_LINK}\">{config.ADMIN_USERNAME}</a>"
+    )
+
+    keyboard = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("🏠 Main Menu", callback_data="open_start"),
+            InlineKeyboardButton("🚀 Server Status", callback_data="open_server"),
+        ],
+        [InlineKeyboardButton("💬 Chat with Admin", url=config.ADMIN_LINK)],
+    ])
+    return help_text, keyboard
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -292,56 +361,10 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if not await check_user_auth(update, context):
         return
 
-    user = update.effective_user
-    is_adm = config.is_admin(user)
-
-    admin_section = ""
-    if is_adm:
-        admin_section = (
-            "\n👑 <b>Admin Commands:</b>\n"
-            "• <code>/changelog</code> — Latest release notes & announcement text\n"
-            "• <code>/cookies</code> — Cookie status & diagnostics\n"
-            "• <code>/clean</code> — Purge temporary download cache\n"
-            "• <code>/broadcast &lt;msg&gt;</code> — Send announcement to all users\n"
-            "• <i>Send cookies.txt file directly to update cookies</i>\n"
-        )
-
-    help_text = (
-        "📖 <b>Universal Downloader — User Manual</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-        "📥 <b>How to Download:</b>\n"
-        "1. Send or forward any public video, photo, or album link.\n"
-        "2. The bot automatically downloads and delivers the media file directly to your chat.\n\n"
-        "🎵 <b>Audio Extraction (<code>/mp3</code>):</b>\n"
-        "• Send <code>/mp3 &lt;link&gt;</code> to extract 192k audio with official album art.\n"
-        "• Or tap <b>Extract MP3</b> directly under any sent video!\n\n"
-        "👥 <b>Group Chats:</b>\n"
-        "Add this bot to any group chat. When any member shares a link, the bot delivers the media directly into the group.\n\n"
-        "📌 <b>All Commands:</b>\n"
-        "• <code>/start</code> — Greeting, status & quick buttons\n"
-        "• <code>/pfp &lt;url or user&gt;</code> — Download HD profile pictures & avatars\n"
-        "• <code>/mp3 &lt;url&gt;</code> — Extract MP3 audio\n"
-        "• <code>/stop</code> — Stop active downloads & clear sessions\n"
-        "• <code>/ping</code> — Check server latency & health\n"
-        "• <code>/stats</code> — User count & download analytics\n"
-        "• <code>/admin</code> — Contact developer directly\n"
-        "• <code>/about</code> — Bot technical specifications\n"
-        "• <code>/server</code> — Check 2GB Local Bot API server status\n"
-        "• <code>/help</code> — Show this manual\n"
-        f"{admin_section}\n"
-        f"💬 <b>Community discussion:</b> <a href=\"https://t.me/BootScreenCommunity\">Join @BootScreenCommunity</a>\n\n"
-        f"👑 <b>Developer:</b> <a href=\"{config.ADMIN_LINK}\">{config.ADMIN_USERNAME}</a>"
-    )
-
-    keyboard = [
-        [
-            InlineKeyboardButton("💬 Chat with Admin", url=config.ADMIN_LINK),
-        ]
-    ]
-
+    help_text, reply_markup = _build_help_view(update.effective_user)
     await update.effective_message.reply_text(
         help_text,
-        reply_markup=InlineKeyboardMarkup(keyboard),
+        reply_markup=reply_markup,
         parse_mode=ParseMode.HTML,
         disable_web_page_preview=True,
     )
@@ -352,13 +375,14 @@ def _build_admin_support_view() -> tuple[str, InlineKeyboardMarkup]:
     admin_text = (
         "👑 <b>Admin & Developer Support</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-        f"• <b>Developer:</b> Rahil Anwar\n"
+        "• <b>Developer:</b> Rahil Anwar\n"
         f"• <b>Telegram:</b> <a href=\"{config.ADMIN_LINK}\">{config.ADMIN_USERNAME}</a>\n"
-        f"• <b>GitHub:</b> <a href=\"https://github.com/rahilanw4r\">github.com/rahilanw4r</a>\n\n"
-        "💬 <i>Have questions, suggestions, or found a broken link? Click below to chat directly!</i>"
+        "• <b>GitHub:</b> <a href=\"https://github.com/rahilanw4r/universal-media-downloader-bot\">universal-media-downloader-bot</a>\n\n"
+        "💬 <i>Found an unsupported link or issue? Send a message directly below!</i>"
     )
     keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("💬 Send Message to @RahilAnw4r", url=config.ADMIN_LINK)]
+        [InlineKeyboardButton("💬 Send Message to @RahilAnw4r", url=config.ADMIN_LINK)],
+        [InlineKeyboardButton("🏠 Back to Start", callback_data="open_start")],
     ])
     return admin_text, keyboard
 
@@ -369,7 +393,7 @@ async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
 
     admin_text, keyboard = _build_admin_support_view()
-    await update.message.reply_text(
+    await update.effective_message.reply_text(
         admin_text,
         reply_markup=keyboard,
         parse_mode=ParseMode.HTML,
@@ -383,25 +407,28 @@ async def about_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
 
     user = update.effective_user
+    active_max = config.get_max_upload_mb()
     about_text = (
         "🤖 <b>Universal Media Downloader</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-        f"• <b>Version:</b> {config.BOT_VERSION}\n"
-        "• <b>Architecture:</b> Python 3.11+ • yt-dlp • FFmpeg • Gallery-DL\n"
-        f"• <b>Runtime:</b> Process uptime {analytics.format_uptime()}\n"
+        f"• <b>Version:</b> <code>v{config.BOT_VERSION}</code>\n"
+        "• <b>Engines:</b> <code>yt-dlp • BotGuard POT • pytubefix • Cobalt • Piped • Invidious • FFmpeg</code>\n"
+        f"• <b>Upload Limit:</b> <code>{active_max:.0f} MB</code> (Auto-Split enabled for unlimited size)\n"
+        f"• <b>Concurrency:</b> <code>{get_active_downloads_count()} / {MAX_CONCURRENT_DOWNLOADS} active</code>\n"
+        f"• <b>Uptime:</b> <code>{analytics.format_uptime()}</code>\n"
         f"• <b>Developer:</b> <a href=\"{config.ADMIN_LINK}\">{config.ADMIN_USERNAME}</a>\n\n"
-        "High-performance media extractor built for speed and reliability."
+        "High-craft multi-engine media extractor built for resilience and zero quality loss."
     )
 
     row = []
     if config.is_admin(user):
         row.append(InlineKeyboardButton("📜 Changelog", callback_data="show_changelog"))
-    row.append(InlineKeyboardButton("💬 Contact Admin", url=config.ADMIN_LINK))
-    keyboard = [row]
+    row.append(InlineKeyboardButton("🚀 Server", callback_data="open_server"))
+    row.append(InlineKeyboardButton("💬 Admin", url=config.ADMIN_LINK))
 
-    await update.message.reply_text(
+    await update.effective_message.reply_text(
         about_text,
-        reply_markup=InlineKeyboardMarkup(keyboard),
+        reply_markup=InlineKeyboardMarkup([row]),
         parse_mode=ParseMode.HTML,
         disable_web_page_preview=True,
     )
@@ -413,18 +440,16 @@ def get_changelog_text() -> str:
         f"📢 <b>Universal Media Downloader v{config.BOT_VERSION} Release Notes</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
         f"🚀 <b>v{config.BOT_VERSION} (Latest Release):</b>\n\n"
-        "• ▶️ <b>YouTube EJS + Deno Engine Overhaul:</b>\n"
-        "  Automatic JS runtime detection (Deno/Bun/QuickJS/Node), EJS solver integration, MP4 stream prioritization, and modernized Innertube client failover.\n\n"
-        "• 📸 <b>Native 1080p Instagram Engine:</b>\n"
-        "  Full unauthenticated Instagram extraction for Reels, single videos, photo posts, and carousels via SaveInsta & Cobalt direct CDN bypass.\n\n"
-        "• 👤 <b>Universal HD Profile Picture Downloader (<code>/pfp</code>):</b>\n"
-        "  Crystal clear full HD avatars across Instagram, GitHub, Telegram, X/Twitter, YouTube, TikTok, Pinterest, Reddit & Threads with working Full HD document delivery.\n\n"
-        "• 🎵 <b>TikTok, Reddit, DiskWala & TeraBox Engines:</b>\n"
-        "  Watermark-free TikTok streams, DASH-merged Reddit video/audio, and high-speed TeraBox/DiskWala direct streaming.\n\n"
-        "• ⚡ <b>Local Bot API 2 GB Mode & Smart Cleanup:</b>\n"
-        "  Automatic Local Bot API daemon management, 2GB+ lossless FFmpeg auto-splitting, and automatic stale cache cleanup.\n\n"
+        "• 🛡️ <b>5-Engine Cookie-Less YouTube IP Bypass:</b>\n"
+        "  In-process <code>EmbeddedBotGuardPTP</code> + Deno/Node EJS inside <code>yt-dlp</code>, silent BotGuard <code>pytubefix</code>, Cobalt relay pool, and federated <b>Piped</b> + <b>Invidious</b> proxies.\n\n"
+        "• ♾️ <b>Universal Zero-Limit Delivery:</b>\n"
+        "  Lossless FFmpeg splitting for videos and MP3 audio, <code>.part001+</code> archive chunking, 50-item carousel batching, and auto document fallback.\n\n"
+        "• ⚡ <b>Smarter Bot Controls & Concurrent Tasks:</b>\n"
+        "  Added <code>/dl [resolution] &lt;url&gt;</code>, reply-to-message commands (<code>/dl</code>, <code>/mp3</code>, <code>/pfp</code>), caption URL parsing, multi-link detection, and single-tap inline <b>Stop</b> buttons.\n\n"
+        "• 📸 <b>Upgraded X (Twitter), Instagram, Reddit & Threads:</b>\n"
+        "  SaveInsta JWT + Cobalt Instagram extraction, X Syndication API + video-to-MP3 fallback, full Threads support, and fixed Full HD File re-downloads.\n\n"
         "━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-        "💡 <i>Tip: Forward this announcement directly to your community group or broadcast it to users with /broadcast!</i>"
+        "💡 <i>Tip: Forward this announcement to your group or use <code>/broadcast</code>!</i>"
     )
 
 
@@ -435,13 +460,13 @@ async def changelog_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
     user = update.effective_user
     if not config.is_admin(user):
-        await update.message.reply_text(
+        await update.effective_message.reply_text(
             "⛔ <b>Access Denied:</b> This command is restricted to the bot administrator.",
             parse_mode=ParseMode.HTML,
         )
         return
 
-    await update.message.reply_text(get_changelog_text(), parse_mode=ParseMode.HTML)
+    await update.effective_message.reply_text(get_changelog_text(), parse_mode=ParseMode.HTML)
 
 
 def _build_stats_view(user) -> tuple[str, InlineKeyboardMarkup]:
@@ -637,6 +662,7 @@ async def execute_download(
     context: ContextTypes.DEFAULT_TYPE,
     user_id: Optional[int] = None,
     force_document: bool = False,
+    resolution: Optional[int] = None,
 ) -> None:
     """Perform download with live progress bar and deliver media to Telegram with concurrency protection."""
     global _active_downloads_count
@@ -648,7 +674,8 @@ async def execute_download(
     if sem.locked():
         try:
             await status_msg.edit_text(
-                "⏳ <b>Queued...</b> Server is processing other downloads. Your task will start shortly!",
+                "⏳ <b>Queued...</b> Server is busy with another download. Your task will start automatically!",
+                reply_markup=_stop_button_markup(),
                 parse_mode=ParseMode.HTML,
             )
         except Exception:
@@ -669,6 +696,7 @@ async def execute_download(
                 tracker=tracker,
                 user_id=user_id or chat_id,
                 force_document=force_document,
+                resolution=resolution,
             )
         finally:
             _active_downloads_count = max(0, _active_downloads_count - 1)
@@ -684,6 +712,7 @@ async def _run_execute_download(
     tracker: ProgressTracker,
     user_id: int,
     force_document: bool = False,
+    resolution: Optional[int] = None,
 ) -> None:
     """Core download and Telegram delivery routine executed under semaphore."""
     if action == "media":
@@ -714,6 +743,7 @@ async def _run_execute_download(
             try:
                 result = await downloader.download_media(
                     url=target_url,
+                    resolution=resolution,
                     progress_callback=tracker.on_progress,
                 )
                 media_type = result.get("type", "video")
@@ -727,6 +757,7 @@ async def _run_execute_download(
                 url_sessions[vid_session_id] = {
                     "url": target_url,
                     "platform": platform,
+                    "resolution": resolution,
                     "time": time.time(),
                     "user_id": user_id,
                     "chat_id": chat_id,
@@ -1393,10 +1424,15 @@ async def _run_execute_download(
                         "1. Export your Instagram cookies using the <b>Get cookies.txt LOCALLY</b> browser extension.\n"
                         "2. Send the <code>cookies.txt</code> file directly in chat or use <code>/cookies</code> (or set <code>INSTAGRAM_COOKIES</code> in <code>.env</code>)."
                     )
+                elif platform == "YouTube" and any(x in raw_err.lower() for x in ("blocked", "sign in", "bot", "cookies", "youtube_proxy")):
+                    help_note = (
+                        "\n\n💡 <b>YouTube IP Bypass Tip:</b> Upload fresh cookies via <code>/cookies</code> "
+                        "or configure <code>YOUTUBE_PROXY</code> / <code>COBALT_API_URL</code> in environment variables."
+                    )
                 elif platform != "Reddit" and any(x in raw_err.lower() for x in ("login required", "sign in", "bot detection", "confirm you're not a bot", "ndus", "appicrypt", "terabox links require", "diskwala links are protected")):
                     help_note = (
                         "\n\n💡 <b>Configuration / Auth Notice:</b> This platform requires a valid session or API key. "
-                        f"Admin can upload an updated <code>cookies.txt</code> using <code>/cookies</code> or configure credentials in <code>.env</code>."
+                        "Admin can upload an updated <code>cookies.txt</code> using <code>/cookies</code> or configure credentials in <code>.env</code>."
                     )
                 elif any(x in raw_err.lower() for x in ("too large", "limit", "exceeds")):
                     active_max = config.get_max_upload_mb()
@@ -1570,17 +1606,113 @@ async def _run_execute_download(
                 await _send_or_edit_error(status_msg, context, chat_id, err_text)
 
 
-async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Extract links from user messages and trigger media download."""
+def _extract_reply_or_arg_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> str:
+    """Extract command arguments, falling back to a replied message's text or caption."""
+    if context.args:
+        return " ".join(context.args).strip()
+    msg = update.effective_message
+    if msg and msg.reply_to_message:
+        return (msg.reply_to_message.text or msg.reply_to_message.caption or "").strip()
+    return ""
+
+
+def _build_initial_status_text(target_url: str, platform: str, resolution: Optional[int] = None) -> str:
+    """Create a contextual initial status banner before starting a download."""
+    link_type = detect_link_type(target_url)
+    clean_url_lower = target_url.lower()
+    is_profile_link = link_type == "profile" or is_profile_url(target_url)
+    is_video_link = not is_profile_link and (
+        link_type == "video"
+        or any(v_kw in clean_url_lower for v_kw in ("/reel/", "/reels/", "/tv/", "/video/", "/watch", "v.redd.it", "tiktok.com", "youtu", "/shorts/"))
+    )
+    res_tag = f" ({resolution}p)" if (resolution and resolution > 0) else ""
+
+    if is_profile_link:
+        return f"👤 <b>Fetching {html.escape(platform)} profile picture...</b>"
+    if is_video_link:
+        return f"🎬 <b>Fetching video{res_tag} from {html.escape(platform)}...</b>"
+    if link_type == "image":
+        return f"⚡ <b>Fetching image from {html.escape(platform)}...</b>"
+    if link_type == "audio":
+        return f"⏳ <b>Extracting audio from {html.escape(platform)}...</b>"
+    if link_type == "document":
+        return f"📦 <b>Downloading file from {html.escape(platform)}...</b>"
+    if link_type == "article":
+        return f"📰 <b>Reading article from {html.escape(platform)}...</b>"
+    return f"⚡ <b>Connecting to {html.escape(platform)}...</b>"
+
+
+async def _dispatch_url_download(
+    message,
+    target_url: str,
+    context: ContextTypes.DEFAULT_TYPE,
+    resolution: Optional[int] = None,
+) -> None:
+    """Send status bubble with inline Stop control and execute download for one URL."""
+    platform = detect_platform(target_url)
+    status_text = _build_initial_status_text(target_url, platform, resolution=resolution)
+    status_msg = await message.reply_text(
+        status_text,
+        reply_markup=_stop_button_markup(),
+        parse_mode=ParseMode.HTML,
+    )
+    await execute_download(
+        chat_id=message.chat.id,
+        status_msg=status_msg,
+        target_url=target_url,
+        platform=platform,
+        action="media",
+        context=context,
+        user_id=message.from_user.id if message.from_user else message.chat.id,
+        resolution=resolution,
+    )
+
+
+async def download_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /dl and /download commands (supports optional resolution like '/dl 720 <url>' & replies)."""
     if not await check_user_auth(update, context):
         return
 
-    message = update.message
-    if not message or not message.text:
+    message = update.effective_message
+    if not message:
         return
 
-    text = message.text.strip()
-    urls = find_urls(text)
+    raw_input = _extract_reply_or_arg_text(update, context)
+    resolution: Optional[int] = None
+    tokens = raw_input.split()
+    if tokens and tokens[0].rstrip("pP").isdigit():
+        val = int(tokens[0].rstrip("pP"))
+        if val in (144, 240, 360, 480, 720, 1080, 1440, 2160):
+            resolution = val
+
+    urls = find_urls(raw_input)
+    if not urls:
+        await message.reply_text(
+            "📥 <b>Download Command Usage:</b>\n\n"
+            "• <code>/dl &lt;url&gt;</code> — Download in full original quality\n"
+            "• <code>/dl 720 &lt;url&gt;</code> — Request target resolution (e.g. <code>360</code>, <code>720</code>, <code>1080</code>)\n"
+            "• <i>Or reply to any message containing a link with <code>/dl</code>!</i>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    await _dispatch_url_download(message, urls[0], context, resolution=resolution)
+
+
+async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Extract links from messages/captions (up to 3 per message) or handles and trigger download."""
+    if not await check_user_auth(update, context):
+        return
+
+    message = update.effective_message
+    if not message:
+        return
+
+    text = (message.text or message.caption or "").strip()
+    if not text:
+        return
+
+    urls = list(dict.fromkeys(find_urls(text)))
     if not urls:
         # Check if the user sent a profile username/handle, e.g. "@cristiano" or "ig:cristiano" or "github torvalds"
         parsed_pfp = parse_profile_input(text)
@@ -1588,6 +1720,7 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             plat, uname, can_url = parsed_pfp
             status_msg = await message.reply_text(
                 f"👤 <b>Fetching {html.escape(plat)} profile picture for @{html.escape(uname)}...</b>",
+                reply_markup=_stop_button_markup(),
                 parse_mode=ParseMode.HTML,
             )
             await execute_download(
@@ -1601,46 +1734,17 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             )
         return
 
-    target_url = urls[0]
-    platform = detect_platform(target_url)
-    link_type = detect_link_type(target_url)
-    clean_url_lower = target_url.lower()
-    is_profile_link = (link_type == "profile" or is_profile_url(target_url))
-    is_video_link = (
-        not is_profile_link and (
-            link_type == "video"
-            or any(v_kw in clean_url_lower for v_kw in ("/reel/", "/reels/", "/tv/", "/video/", "/watch", "v.redd.it", "tiktok.com", "youtu", "/shorts/"))
+    max_batch = 3
+    selected_urls = urls[:max_batch]
+    if len(urls) > max_batch:
+        await message.reply_text(
+            f"ℹ️ <i>Found {len(urls)} links; processing the first {max_batch} links now.</i>",
+            parse_mode=ParseMode.HTML,
         )
-    )
 
-    if is_profile_link:
-        status_text = f"👤 <b>Fetching {html.escape(platform)} profile picture...</b>"
-    elif is_video_link:
-        status_text = f"🎬 <b>Fetching video from {html.escape(platform)}...</b>"
-    elif link_type == "image":
-        status_text = f"⚡ <b>Fetching image from {html.escape(platform)}...</b>"
-    elif link_type == "audio":
-        status_text = f"⏳ <b>Extracting audio from {html.escape(platform)}...</b>"
-    elif link_type == "document":
-        status_text = f"📦 <b>Downloading file from {html.escape(platform)}...</b>"
-    elif link_type == "article":
-        status_text = f"📰 <b>Reading article from {html.escape(platform)}...</b>"
-    else:
-        status_text = f"⚡ <b>Connecting to {html.escape(platform)}...</b>"
-
-    status_msg = await message.reply_text(
-        status_text,
-        parse_mode=ParseMode.HTML,
-    )
-    await execute_download(
-        chat_id=message.chat.id,
-        status_msg=status_msg,
-        target_url=target_url,
-        platform=platform,
-        action="media",
-        context=context,
-        user_id=message.from_user.id if message.from_user else message.chat.id,
-    )
+    await asyncio.gather(*[
+        _dispatch_url_download(message, u, context) for u in selected_urls
+    ])
 
 
 async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1668,6 +1772,21 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
 
     await query.answer()
 
+    # 0. Inline Stop Active Downloads
+    if data == "stop_active":
+        chat_id = update.effective_chat.id if update.effective_chat else user_id
+        cancelled = cancel_user_tasks(user_id)
+        if chat_id != user_id:
+            cancelled += cancel_user_tasks(chat_id)
+        try:
+            await query.edit_message_text(
+                f"🛑 <b>Stopped!</b> Cancelled <code>{cancelled}</code> active task(s).",
+                parse_mode=ParseMode.HTML,
+            )
+        except Exception:
+            pass
+        return
+
     # Show Changelog (Admin only)
     if data == "show_changelog":
         if not config.is_admin(user):
@@ -1676,7 +1795,18 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
         await query.message.reply_text(get_changelog_text(), parse_mode=ParseMode.HTML)
         return
 
-    # 1. Open Admin Contact
+    # Navigation callbacks: Start, Help, Admin, Server Status
+    if data == "open_start":
+        bot_username = context.bot.username if (context.bot and context.bot.username) else ""
+        text, keyboard = _build_start_view(user, bot_username)
+        await query.message.reply_text(
+            text,
+            reply_markup=keyboard,
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+        )
+        return
+
     if data == "open_admin":
         admin_text, keyboard = _build_admin_support_view()
         await query.message.reply_text(
@@ -1687,9 +1817,12 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
         )
         return
 
-    # 2. Open Help
     if data == "open_help":
         await help_command(update, context)
+        return
+
+    if data == "open_server":
+        await server_status_command(update, context)
         return
 
     # 3. Refresh Analytics Dashboard
@@ -1781,24 +1914,26 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
                 context=context,
                 user_id=user_id,
                 force_document=True,
+                resolution=session.get("resolution"),
             )
 
 
 async def audio_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /mp3 and /audio commands to directly extract MP3."""
+    """Handle /mp3 and /audio commands (supports inline args or replying to a message)."""
     if not await check_user_auth(update, context):
         return
 
-    message = update.message
+    message = update.effective_message
     if not message:
         return
 
-    text = message.text or ""
+    text = _extract_reply_or_arg_text(update, context)
     urls = find_urls(text)
     if not urls:
         await message.reply_text(
             "💡 <b>Usage:</b> <code>/mp3 &lt;url&gt;</code>\n"
-            "Example: <code>/mp3 https://youtu.be/dQw4w9WgXcQ</code>",
+            "Example: <code>/mp3 https://youtu.be/dQw4w9WgXcQ</code>\n"
+            "<i>Or reply to a message containing a link with <code>/mp3</code>!</i>",
             parse_mode=ParseMode.HTML,
         )
         return
@@ -1808,6 +1943,7 @@ async def audio_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
     status_msg = await message.reply_text(
         f"⏳ Extracting MP3 audio from <b>{html.escape(platform)}</b>...",
+        reply_markup=_stop_button_markup(),
         parse_mode=ParseMode.HTML,
     )
     await execute_download(
@@ -1822,20 +1958,20 @@ async def audio_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 async def profile_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /profile, /pfp, and /avatar commands to download HD profile pictures."""
+    """Handle /profile, /pfp, and /avatar commands (supports args or replying to a message)."""
     if not await check_user_auth(update, context):
         return
 
-    message = update.message
-    if not message or not message.text:
+    message = update.effective_message
+    if not message:
         return
 
-    parts = message.text.strip().split(maxsplit=1)
-    if len(parts) < 2:
+    query_str = _extract_reply_or_arg_text(update, context)
+    if not query_str:
         await message.reply_text(
             "👤 <b>Profile Picture Downloader (HD)</b>\n"
             "━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-            "Download full-resolution profile pictures & avatars from any platform:\n\n"
+            "Download full-resolution profile pictures & avatars from 8+ platforms:\n\n"
             "💡 <b>Usage Examples:</b>\n"
             "• <code>/pfp https://instagram.com/cristiano</code>\n"
             "• <code>/pfp instagram cristiano</code>\n"
@@ -1843,13 +1979,12 @@ async def profile_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             "• <code>/pfp x elonmusk</code>\n"
             "• <code>/pfp @cristiano</code>\n"
             "• <code>/pfp t.me/durov</code>\n\n"
-            "<i>You can also paste any profile link directly in chat!</i>",
+            "<i>You can also paste any profile link directly or reply with /pfp!</i>",
             parse_mode=ParseMode.HTML,
             disable_web_page_preview=True,
         )
         return
 
-    query_str = parts[1].strip()
     parsed = parse_profile_input(query_str)
     if not parsed:
         await message.reply_text(
@@ -1866,6 +2001,7 @@ async def profile_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     status_msg = await message.reply_text(
         f"👤 <b>Fetching {html.escape(platform)} profile picture for @{html.escape(username)}...</b>",
+        reply_markup=_stop_button_markup(),
         parse_mode=ParseMode.HTML,
     )
     await execute_download(
@@ -1942,20 +2078,22 @@ async def ping_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         f"⚡ <b>Latency:</b> <code>{latency_ms} ms</code>\n"
         f"⏱️ <b>Uptime:</b> <code>{analytics.format_uptime()}</code>\n"
         f"🔄 <b>Active Downloads:</b> <code>{active_downloads} / {MAX_CONCURRENT_DOWNLOADS}</code>\n"
-        f"🤖 <b>Architecture:</b> Python 3 • yt-dlp • FFmpeg • Gallery-DL\n\n"
-        f"<i>All download pipelines running smoothly.</i>"
+        f"📦 <b>Max Single Upload:</b> <code>{config.get_max_upload_mb():.0f} MB</code>\n"
+        f"🤖 <b>Version:</b> <code>v{config.BOT_VERSION}</code>\n\n"
+        "<i>All download & relay pipelines running smoothly.</i>"
     )
     keyboard = InlineKeyboardMarkup([
         [
             InlineKeyboardButton("📊 Stats", callback_data="refresh_stats"),
-            InlineKeyboardButton("💬 Contact Admin", url=config.ADMIN_LINK),
-        ]
+            InlineKeyboardButton("🚀 Server", callback_data="open_server"),
+        ],
+        [InlineKeyboardButton("💬 Contact Admin", url=config.ADMIN_LINK)],
     ])
     await msg.edit_text(ping_text, reply_markup=keyboard, parse_mode=ParseMode.HTML)
 
 
 async def server_status_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /server and /api - Show Local Telegram Bot API server status and 2GB capabilities."""
+    """Handle /server and /api - Show Local Telegram Bot API server status and unlimited capabilities."""
     if not await check_user_auth(update, context):
         return
 
@@ -1964,27 +2102,30 @@ async def server_status_command(update: Update, context: ContextTypes.DEFAULT_TY
     is_local = bool(config.LOCAL_BOT_API_URL and status.get("is_running"))
     active_max_mb = config.get_max_upload_mb()
 
-    mode_title = "🌐 Local Telegram Bot API (2,000 MB / 2 GB Mode)" if is_local else "☁️ Cloud Telegram API (50 MB Mode)"
+    mode_title = "🌐 Local Telegram Bot API (2,000 MB / 2 GB Mode)" if is_local else "☁️ Cloud Telegram API (50 MB + Auto-Split)"
     status_icon = "🟢 ACTIVE" if is_local else "🟡 CLOUD DEFAULT"
     limit_note = " (2.0 GB)" if active_max_mb >= 1000 else " (50 MB)"
 
+    engine_ver = status.get("version") or f"v{config.BOT_VERSION}"
     text = (
         f"🚀 <b>Bot API Server Status:</b> <code>{status_icon}</code>\n"
         "━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
         f"▫️ <b>Current Architecture:</b> {mode_title}\n"
         f"▫️ <b>Max Single Upload:</b> <code>{active_max_mb:.0f} MB</code>{limit_note}\n"
         f"▫️ <b>Local Zero-Copy Transfer:</b> <code>{'Enabled' if config.LOCAL_BOT_API_LOCAL_MODE else 'Disabled'}</code>\n"
-        f"▫️ <b>2GB+ Video Auto-Split:</b> <code>{'Enabled (~1.95 GB parts)' if config.AUTO_SPLIT_OVERSIZED_VIDEOS else 'Disabled'}</code>\n"
+        f"▫️ <b>Auto-Split Engine:</b> <code>{'Enabled (Video, Audio, Archives, 50-item Albums)' if config.AUTO_SPLIT_OVERSIZED_VIDEOS else 'Disabled'}</code>\n"
+        f"▫️ <b>YouTube IP Bypass:</b> <code>BotGuard POT • pytubefix • Cobalt • Piped • Invidious</code>\n"
         f"▫️ <b>API Server Endpoint:</b> <code>{html.escape(config.LOCAL_BOT_API_URL or 'https://api.telegram.org')}</code>\n"
-        f"▫️ <b>Engine Version:</b> <code>{html.escape(status.get('version') or 'Bot API 10.2')}</code>\n\n"
-        "💡 <b>2GB+ Support Note:</b>\n"
-        "Videos of ANY size (2GB, 3GB, 5GB, 10GB+) are automatically downloaded and delivered in high-speed, seamless ~1.95 GB playable parts!"
+        f"▫️ <b>Engine Version:</b> <code>{html.escape(engine_ver)}</code>\n\n"
+        "💡 <b>Zero Size Ceilings:</b>\n"
+        "Oversized videos, MP3s, archives, and multi-slide albums of ANY size are automatically split or batched cleanly!"
     )
     keyboard = InlineKeyboardMarkup([
         [
             InlineKeyboardButton("📊 Stats", callback_data="refresh_stats"),
-            InlineKeyboardButton("💬 Contact Developer", url=config.ADMIN_LINK),
-        ]
+            InlineKeyboardButton("🏠 Main Menu", callback_data="open_start"),
+        ],
+        [InlineKeyboardButton("💬 Contact Developer", url=config.ADMIN_LINK)],
     ])
     await update.effective_message.reply_text(text, reply_markup=keyboard, parse_mode=ParseMode.HTML)
 
@@ -2056,7 +2197,7 @@ async def cookies_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     user = update.effective_user
     if not config.is_admin(user):
-        await update.message.reply_text(
+        await update.effective_message.reply_text(
             "⛔ <b>Access Denied:</b> This command is restricted to the bot admin.",
             parse_mode=ParseMode.HTML,
         )
@@ -2067,19 +2208,20 @@ async def cookies_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         arg_lower = context.args[0].lower()
         if arg_lower in ("clear", "delete", "reset", "remove"):
             config.delete_cookies_file()
-            await update.message.reply_text(
+            await update.effective_message.reply_text(
                 "🗑️ <b>Cookies Cleared!</b>\n\n"
                 "The saved <code>cookies.txt</code> file has been removed.\n"
-                "The bot is now operating in cookie-less mobile client bypass mode.",
+                "The bot is now operating in 5-engine cookie-less YouTube bypass mode.",
                 parse_mode=ParseMode.HTML,
             )
             return
 
         # Attempt to parse pasted cookie content directly
-        raw_text = update.message.text.split(None, 1)[1] if " " in update.message.text else ""
+        raw_msg = update.effective_message.text or ""
+        raw_text = raw_msg.split(None, 1)[1] if " " in raw_msg else ""
         if raw_text and config.save_cookies_file(raw_text):
             st = config.get_cookies_status()
-            await update.message.reply_text(_format_cookies_updated_msg(st), parse_mode=ParseMode.HTML)
+            await update.effective_message.reply_text(_format_cookies_updated_msg(st), parse_mode=ParseMode.HTML)
             return
 
     st = config.get_cookies_status()
@@ -2104,13 +2246,13 @@ async def cookies_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         f"• <b>Instagram:</b> <code>{st.get('instagram_cookies', 0)}</code> cookies ({ig_login_icon})\n"
         f"• <b>TeraBox:</b> <code>{st.get('terabox_cookies', 0)}</code> cookies ({tb_login_icon})\n"
         f"• <b>Storage File:</b> <code>{html.escape(str(st.get('path') or 'None'))}</code>\n\n"
-        "⚡ <b>Mobile Client Bypass:</b> YouTube downloads automatically use iOS/Android bypass when cookies expire.\n\n"
+        "⚡ <b>Cookie-Less Bypass:</b> YouTube runs <code>BotGuard POT + pytubefix + Cobalt + Piped + Invidious</code> automatically.\n\n"
         "📤 <b>How to Manage Cookies:</b>\n"
         "1. Send or forward a <code>cookies.txt</code> or <code>cookies.json</code> file to this chat.\n"
         "2. Or paste cookies via <code>/cookies &lt;content&gt;</code>.\n"
         "3. Clear cookies anytime with <code>/cookies clear</code>."
     )
-    await update.message.reply_text(msg, parse_mode=ParseMode.HTML)
+    await update.effective_message.reply_text(msg, parse_mode=ParseMode.HTML)
 
 
 async def admin_document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -2160,34 +2302,61 @@ async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYP
 
 
 async def post_init(application: Application) -> None:
-    """Register bot commands in Telegram's native command menu."""
-    commands = [
+    """Register bot commands in Telegram's native command menu (user + admin scopes)."""
+    user_commands = [
         BotCommand("start", "Start the bot & main menu"),
-        BotCommand("pfp", "Download HD profile picture / avatar"),
+        BotCommand("dl", "Download link (optional quality: /dl 720 url)"),
         BotCommand("mp3", "Extract MP3 audio (192kbps)"),
+        BotCommand("pfp", "Download HD profile picture / avatar"),
         BotCommand("stop", "Stop active downloads & clear sessions"),
         BotCommand("ping", "Check bot latency & server status"),
-        BotCommand("server", "Check 2GB Local Bot API server status"),
+        BotCommand("server", "Check API limits & engine mode"),
         BotCommand("stats", "View download analytics"),
         BotCommand("help", "User manual & instructions"),
         BotCommand("about", "About bot & specifications"),
         BotCommand("admin", "Contact developer / support"),
     ]
+    admin_commands = user_commands + [
+        BotCommand("cookies", "Cookie diagnostics & upload"),
+        BotCommand("clean", "Purge leftover temp downloads"),
+        BotCommand("changelog", "View latest release notes"),
+        BotCommand("broadcast", "Broadcast message to all users"),
+    ]
     try:
-        await application.bot.set_my_commands(commands)
+        await application.bot.set_my_commands(user_commands)
+        for adm_id in getattr(config, "ADMIN_USER_IDS", set()):
+            try:
+                await application.bot.set_my_commands(admin_commands, scope=BotCommandScopeChat(chat_id=adm_id))
+            except Exception:
+                pass
         logger.info("Telegram command menu successfully registered.")
     except Exception as e:
         logger.warning("Could not register Telegram command menu: %s", e)
 
 
 class HealthHandler(BaseHTTPRequestHandler):
-    """Simple HTTP handler to satisfy cloud health checks and enable keep-alive pings."""
+    """Simple HTTP handler to satisfy cloud health checks and provide lightweight telemetry."""
 
     def do_GET(self):
+        if self.path.startswith("/health"):
+            payload = json.dumps({
+                "status": "ok",
+                "version": config.BOT_VERSION,
+                "uptime": analytics.format_uptime(),
+                "active_downloads": get_active_downloads_count(),
+                "max_concurrent": MAX_CONCURRENT_DOWNLOADS,
+                "max_upload_mb": config.get_max_upload_mb(),
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-type", "application/json; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+
         self.send_response(200)
         self.send_header("Content-type", "text/plain; charset=utf-8")
         self.end_headers()
-        self.wfile.write(b"OK - Universal Media Downloader Bot is running!\n")
+        self.wfile.write(f"OK - Universal Media Downloader Bot v{config.BOT_VERSION} running\n".encode("utf-8"))
 
     def log_message(self, format, *args):
         # Suppress periodic health check logs to keep terminal output clean
@@ -2249,6 +2418,7 @@ def main():
     builder = (
         Application.builder()
         .token(config.TELEGRAM_BOT_TOKEN)
+        .concurrent_updates(True)
         .read_timeout(1800)
         .write_timeout(1800)
         .connect_timeout(60)
@@ -2294,6 +2464,8 @@ def main():
     # Core commands
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("help", help_command))
+    app.add_handler(CommandHandler("dl", download_command))
+    app.add_handler(CommandHandler("download", download_command))
     app.add_handler(CommandHandler("server", server_status_command))
     app.add_handler(CommandHandler("api", server_status_command))
     app.add_handler(CommandHandler("admin", admin_command))
@@ -2319,11 +2491,11 @@ def main():
     # Buttons callback
     app.add_handler(CallbackQueryHandler(button_callback_handler))
 
-    # Admin document handler (e.g. cookies.txt file uploads)
-    app.add_handler(MessageHandler(filters.Document.ALL & ~filters.COMMAND, admin_document_handler))
+    # All text & captioned messages with URLs or handles
+    app.add_handler(MessageHandler((filters.TEXT | filters.CAPTION) & ~filters.COMMAND, text_handler))
 
-    # All text messages with URLs
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler))
+    # Admin document handler in separate group (handles cookies.txt/json without blocking captioned media URLs)
+    app.add_handler(MessageHandler(filters.Document.ALL & ~filters.COMMAND, admin_document_handler), group=1)
 
     # Global unhandled error handler
     app.add_error_handler(global_error_handler)

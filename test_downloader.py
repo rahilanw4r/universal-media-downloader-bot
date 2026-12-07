@@ -300,7 +300,28 @@ class TestDownloader(unittest.TestCase):
             self.assertTrue(callable(bot.ping_command))
             self.assertTrue(callable(bot.clean_command))
             self.assertTrue(callable(bot.stop_command))
+            self.assertTrue(callable(bot.download_command))
+            self.assertTrue(callable(bot.server_status_command))
             self.assertTrue(callable(bot.post_init))
+
+            # Verify helper views & reply/arg extraction
+            dummy_user = DummyTelegramUser(12345, "tester", "Tom & <Jerry>")
+            start_txt, start_kb = bot._build_start_view(dummy_user, "my_test_bot")
+            self.assertIn("Tom &amp; &lt;Jerry&gt;", start_txt)
+            self.assertIn("/dl", start_txt)
+            self.assertTrue(len(start_kb.inline_keyboard) >= 2)
+
+            help_txt, help_kb = bot._build_help_view(dummy_user)
+            self.assertIn("/dl", help_txt)
+            self.assertIn("50-item", help_txt)
+            self.assertTrue(len(help_kb.inline_keyboard) >= 1)
+
+            fake_ctx = MagicMock()
+            fake_ctx.args = []
+            fake_upd = MagicMock()
+            fake_upd.effective_message.reply_to_message.text = None
+            fake_upd.effective_message.reply_to_message.caption = "Check this: https://youtu.be/dQw4w9WgXcQ"
+            self.assertEqual(bot._extract_reply_or_arg_text(fake_upd, fake_ctx), "Check this: https://youtu.be/dQw4w9WgXcQ")
         except ModuleNotFoundError as e:
             if "telegram" in str(e):
                 self.skipTest("python-telegram-bot not installed in test environment")
