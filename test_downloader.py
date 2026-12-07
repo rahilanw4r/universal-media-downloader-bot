@@ -480,7 +480,7 @@ class TestDownloader(unittest.TestCase):
                     self.assertIn("https://buymeacoffee.com/rahilanwar", adm_txt)
                     self.assertIn("https://buymeacoffee.com/rahilanwar", adm_urls)
 
-                    # Non-admin /stats must be blocked cleanly
+                    # Non-admin /stats and /server must both be blocked cleanly
                     import asyncio
                     from unittest.mock import AsyncMock
                     non_adm_upd = MagicMock()
@@ -493,6 +493,16 @@ class TestDownloader(unittest.TestCase):
                     non_adm_upd.effective_message.reply_text.assert_called_once()
                     denied_msg = non_adm_upd.effective_message.reply_text.call_args[0][0]
                     self.assertIn("Access Denied", denied_msg)
+
+                    non_adm_upd.effective_message.reply_text.reset_mock()
+                    with patch("bot.check_user_auth", new=AsyncMock(return_value=True)):
+                        asyncio.run(bot.server_status_command(non_adm_upd, MagicMock()))
+                    non_adm_upd.effective_message.reply_text.assert_called_once()
+                    self.assertIn("Access Denied", non_adm_upd.effective_message.reply_text.call_args[0][0])
+
+                    _, help_kb_pub = bot._build_help_view(DummyTelegramUser(1, "u", "User"))
+                    help_cbs = [btn.callback_data for row in help_kb_pub.inline_keyboard for btn in row if btn.callback_data]
+                    self.assertNotIn("open_server", help_cbs)
 
             with patch.object(config, "PROMO_CHANNELS_ENABLED", False):
                 self.assertIsNone(bot.get_media_post_keyboard())

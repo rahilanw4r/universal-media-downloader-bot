@@ -202,8 +202,7 @@ All settings are configured via environment variables or `.env`:
 | `/mp3 <url>` | `/audio` | Extract 192 kbps MP3 with embedded thumbnail & ID3 tags |
 | `/pfp <url or user>` | `/profile`, `/avatar` | Fetch full-resolution profile picture from 8+ platforms |
 | `/stop` | `/cancel` | Abort active downloads and reset session state |
-| `/ping` | — | Measure bot response latency and live upload server status |
-| `/server` | `/api` | Inspect active Telegram API ceiling (`50 MB` vs `2000 MB`), disk, and engine status |
+| `/ping` | — | Measure bot response latency and status |
 | `/about` | — | Bot engine architecture and release version (`v2.10.0`) |
 | `/admin` | `/contact` | Direct developer contact (`@RahilAnw4r`) |
 
@@ -212,6 +211,7 @@ All settings are configured via environment variables or `.env`:
 | Command | Aliases | Description |
 |---|---|---|
 | `/stats` | `/analytics` | Private global metrics: user count, downloads, platform breakdown (Admin only) |
+| `/server` | `/api` | Inspect active Telegram API ceiling (`50 MB` vs `2000 MB`) and engine mode (Admin only) |
 | `/changelog` | — | Latest release notes directly in Telegram (Admin only) |
 | `/cookies` | `/cookie` | Inspect active YouTube/Instagram/TeraBox cookies or upload fresh `cookies.txt` |
 | `/clean` | `/clearcache` | Purge cached temp directories in `downloads/` |
