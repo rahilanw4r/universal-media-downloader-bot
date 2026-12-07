@@ -63,7 +63,7 @@ logger = logging.getLogger(__name__)
 downloader = MediaDownloader()
 
 # Concurrency limiter to protect host from CPU/memory exhaustion
-MAX_CONCURRENT_DOWNLOADS = max(1, int(os.getenv("MAX_CONCURRENT_DOWNLOADS", "3")))
+MAX_CONCURRENT_DOWNLOADS = max(1, int(os.getenv("MAX_CONCURRENT_DOWNLOADS", "5")))
 download_semaphore: Optional[asyncio.Semaphore] = None
 _active_downloads_count = 0
 
@@ -843,9 +843,10 @@ async def _run_execute_download(
                         doc_session_id=None if force_document else vid_session_id,
                     )
 
+                    send_as_doc = force_document or (filesize_mb > 9.5)
                     with open(file_path, "rb") as f:
                         try:
-                            if force_document:
+                            if send_as_doc:
                                 await context.bot.send_document(
                                     chat_id=chat_id,
                                     document=f,
@@ -870,7 +871,7 @@ async def _run_execute_download(
                             if "parse entities" in err_str:
                                 f.seek(0)
                                 plain_caption = f"🖼️ {title[:100]}\n\n▫️ Platform: {platform}\n▫️ Size: {filesize_mb:.1f} MB"
-                                if force_document:
+                                if send_as_doc:
                                     await context.bot.send_document(
                                         chat_id=chat_id,
                                         document=f,
@@ -888,8 +889,8 @@ async def _run_execute_download(
                                         read_timeout=300,
                                         write_timeout=300,
                                     )
-                            elif "image_process_failed" in err_str:
-                                logger.warning("send_photo rejected with image_process_failed; falling back to document")
+                            elif any(x in err_str for x in ("image_process_failed", "photo_invalid", "too big", "file is too big")):
+                                logger.warning("send_photo rejected (%s); falling back to document", e)
                                 f.seek(0)
                                 await context.bot.send_document(
                                     chat_id=chat_id,
@@ -897,12 +898,14 @@ async def _run_execute_download(
                                     caption=caption,
                                     parse_mode=ParseMode.HTML,
                                     reply_markup=photo_keyboard,
+                                    read_timeout=300,
+                                    write_timeout=300,
                                 )
                             else:
                                 raise
                     analytics.track_download(chat_id, platform, "photo")
 
-                # 2. Multi-item album / carousel delivery
+                # 2. Multi-item album / carousel delivery (batched in groups of 10 with no item limit)
                 elif media_type == "album":
                     await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_PHOTO)
                     file_paths: List[Path] = result.get("file_paths", [])
@@ -916,134 +919,159 @@ async def _run_execute_download(
                     has_video_in_album = any(fp.suffix.lower() in VIDEO_EXTS for fp in file_paths)
                     album_kb = get_media_post_keyboard(vid_session_id if (has_video_in_album or is_video_link) else None)
 
-                    media = []
-                    open_files = []
-                    try:
-                        for idx, fp in enumerate(file_paths[:10]):  # Telegram maximum is 10 items
-                            fh = open(fp, "rb")
-                            open_files.append(fh)
-                            item_caption = caption if idx == 0 else None
-                            if fp.suffix.lower() in VIDEO_EXTS:
-                                media.append(InputMediaVideo(media=fh, caption=item_caption, parse_mode=ParseMode.HTML))
-                            else:
-                                media.append(InputMediaPhoto(media=fh, caption=item_caption, parse_mode=ParseMode.HTML))
-
+                    for batch_start in range(0, len(file_paths), 10):
+                        batch = file_paths[batch_start:batch_start + 10]
+                        media = []
+                        open_files = []
                         try:
-                            await context.bot.send_media_group(
-                                chat_id=chat_id,
-                                media=media,
-                                read_timeout=300,
-                                write_timeout=300,
-                            )
-                        except Exception as e:
-                            err_str = str(e).lower()
-                            if "parse entities" in err_str:
-                                plain_caption = f"📸 {title[:100]}\n\n▫️ Platform: {platform}\n▫️ Items: {item_count} files\n▫️ Total Size: {filesize_mb:.1f} MB"
-                                for item in media:
-                                    item.parse_mode = None
-                                    if item.caption:
-                                        item.caption = plain_caption
-                                    if hasattr(item.media, "seek"):
-                                        item.media.seek(0)
+                            for idx, fp in enumerate(batch):
+                                fh = open(fp, "rb")
+                                open_files.append(fh)
+                                item_caption = caption if (batch_start == 0 and idx == 0) else None
+                                if fp.suffix.lower() in VIDEO_EXTS:
+                                    media.append(InputMediaVideo(media=fh, caption=item_caption, parse_mode=ParseMode.HTML))
+                                else:
+                                    media.append(InputMediaPhoto(media=fh, caption=item_caption, parse_mode=ParseMode.HTML))
+
+                            try:
                                 await context.bot.send_media_group(
                                     chat_id=chat_id,
                                     media=media,
                                     read_timeout=300,
                                     write_timeout=300,
                                 )
-                            elif "image_process_failed" in err_str or "failed to send message" in err_str:
-                                logger.warning("send_media_group failed with %s; falling back to individual items...", e)
-                                for idx, fp in enumerate(file_paths[:10]):
-                                    item_caption = caption if idx == 0 else None
-                                    is_last_item = (idx == min(len(file_paths[:10]) - 1, 9))
-                                    with open(fp, "rb") as item_fh:
-                                        try:
-                                            if fp.suffix.lower() in VIDEO_EXTS:
-                                                await context.bot.send_video(
+                            except Exception as e:
+                                err_str = str(e).lower()
+                                if "parse entities" in err_str:
+                                    plain_caption = f"📸 {title[:100]}\n\n▫️ Platform: {platform}\n▫️ Items: {item_count} files\n▫️ Total Size: {filesize_mb:.1f} MB"
+                                    for item in media:
+                                        item.parse_mode = None
+                                        if item.caption:
+                                            item.caption = plain_caption
+                                        if hasattr(item.media, "seek"):
+                                            item.media.seek(0)
+                                    await context.bot.send_media_group(
+                                        chat_id=chat_id,
+                                        media=media,
+                                        read_timeout=300,
+                                        write_timeout=300,
+                                    )
+                                elif any(k in err_str for k in ("image_process_failed", "failed to send message", "photo_invalid", "too big")):
+                                    logger.warning("send_media_group failed with %s; falling back to individual items...", e)
+                                    for idx, fp in enumerate(batch):
+                                        item_caption = caption if (batch_start == 0 and idx == 0) else None
+                                        is_last_item = (batch_start + idx == item_count - 1)
+                                        with open(fp, "rb") as item_fh:
+                                            try:
+                                                if fp.suffix.lower() in VIDEO_EXTS:
+                                                    await context.bot.send_video(
+                                                        chat_id=chat_id,
+                                                        video=item_fh,
+                                                        caption=item_caption,
+                                                        parse_mode=ParseMode.HTML,
+                                                        reply_markup=album_kb if is_last_item else None,
+                                                    )
+                                                elif fp.stat().st_size <= 9.5 * 1024 * 1024:
+                                                    await context.bot.send_photo(
+                                                        chat_id=chat_id,
+                                                        photo=item_fh,
+                                                        caption=item_caption,
+                                                        parse_mode=ParseMode.HTML,
+                                                        reply_markup=album_kb if is_last_item else None,
+                                                    )
+                                                else:
+                                                    await context.bot.send_document(
+                                                        chat_id=chat_id,
+                                                        document=item_fh,
+                                                        caption=item_caption,
+                                                        reply_markup=album_kb if is_last_item else None,
+                                                    )
+                                            except Exception:
+                                                item_fh.seek(0)
+                                                await context.bot.send_document(
                                                     chat_id=chat_id,
-                                                    video=item_fh,
+                                                    document=item_fh,
                                                     caption=item_caption,
-                                                    parse_mode=ParseMode.HTML,
                                                     reply_markup=album_kb if is_last_item else None,
                                                 )
-                                            else:
-                                                await context.bot.send_photo(
-                                                    chat_id=chat_id,
-                                                    photo=item_fh,
-                                                    caption=item_caption,
-                                                    parse_mode=ParseMode.HTML,
-                                                    reply_markup=album_kb if is_last_item else None,
-                                                )
-                                        except Exception:
-                                            item_fh.seek(0)
-                                            await context.bot.send_document(
-                                                chat_id=chat_id,
-                                                document=item_fh,
-                                                caption=item_caption,
-                                                reply_markup=album_kb if is_last_item else None,
-                                            )
-                            else:
-                                raise
+                                else:
+                                    raise
+                        finally:
+                            for fh in open_files:
+                                fh.close()
 
-                        if album_kb:
-                            try:
-                                await context.bot.send_message(
-                                    chat_id=chat_id,
-                                    text=(
-                                        f"✨ <b>Download complete!</b>\n\n"
-                                        f"📸 <b>{html.escape(title[:100])}</b>\n"
-                                        f"▫️ <b>Platform:</b> {html.escape(platform)} ({item_count} files)\n"
-                                        f"▫️ <b>Total Size:</b> {filesize_mb:.1f} MB"
-                                    ),
-                                    reply_markup=album_kb,
-                                    parse_mode=ParseMode.HTML,
-                                )
-                            except Exception:
-                                pass
+                    if album_kb:
+                        try:
+                            await context.bot.send_message(
+                                chat_id=chat_id,
+                                text=(
+                                    f"✨ <b>Download complete!</b>\n\n"
+                                    f"📸 <b>{html.escape(title[:100])}</b>\n"
+                                    f"▫️ <b>Platform:</b> {html.escape(platform)} ({item_count} files)\n"
+                                    f"▫️ <b>Total Size:</b> {filesize_mb:.1f} MB"
+                                ),
+                                reply_markup=album_kb,
+                                parse_mode=ParseMode.HTML,
+                            )
+                        except Exception:
+                            pass
 
-                        analytics.track_download(chat_id, platform, "album")
-                    finally:
-                        for fh in open_files:
-                            fh.close()
+                    analytics.track_download(chat_id, platform, "album")
 
-                # 3. Document / ZIP Archive delivery (GitHub repositories, direct files, APKs, etc.)
+                # 3. Document / ZIP Archive delivery (supports auto-split multi-part archives of any size)
                 elif media_type == "document":
                     await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_DOCUMENT)
                     file_path = result["file_path"]
-                    caption = (
-                        f"📦 <b>{html.escape(title[:100])}</b>\n\n"
-                        f"▫️ <b>Platform:</b> {html.escape(platform)}\n"
-                        f"▫️ <b>Size:</b> {filesize_mb:.1f} MB"
-                    )
+                    doc_paths: List[Path] = result.get("file_paths") or [file_path]
+                    is_split_doc = result.get("is_split", False) and len(doc_paths) > 1
                     file_ext = Path(file_path).suffix.lower()
                     is_media_file = file_ext in VIDEO_EXTS or file_ext in (".mp3", ".m4a", ".wav", ".flac", ".ogg", ".opus", ".aac")
                     doc_keyboard = get_media_post_keyboard(vid_session_id if (is_video_link or is_media_file) else None)
 
-                    with open(file_path, "rb") as f:
-                        try:
-                            await context.bot.send_document(
-                                chat_id=chat_id,
-                                document=f,
-                                caption=caption,
-                                parse_mode=ParseMode.HTML,
-                                reply_markup=doc_keyboard,
-                                read_timeout=600,
-                                write_timeout=600,
+                    for part_idx, dp in enumerate(doc_paths):
+                        part_size_mb = Path(dp).stat().st_size / (1024 * 1024)
+                        if is_split_doc:
+                            part_caption = (
+                                f"📦 <b>{html.escape(title[:85])}</b> (Part {part_idx + 1}/{len(doc_paths)})\n\n"
+                                f"▫️ <b>Platform:</b> {html.escape(platform)}\n"
+                                f"▫️ <b>Part Size:</b> {part_size_mb:.1f} MB (Total: {filesize_mb:.1f} MB)"
                             )
-                        except Exception as e:
-                            if "parse entities" in str(e).lower():
-                                f.seek(0)
-                                plain_caption = f"📦 {title[:100]}\n\n▫️ Platform: {platform}\n▫️ Size: {filesize_mb:.1f} MB"
+                            plain_caption = (
+                                f"📦 {title[:85]} (Part {part_idx + 1}/{len(doc_paths)})\n\n"
+                                f"▫️ Platform: {platform}\n▫️ Part Size: {part_size_mb:.1f} MB"
+                            )
+                        else:
+                            part_caption = (
+                                f"📦 <b>{html.escape(title[:100])}</b>\n\n"
+                                f"▫️ <b>Platform:</b> {html.escape(platform)}\n"
+                                f"▫️ <b>Size:</b> {filesize_mb:.1f} MB"
+                            )
+                            plain_caption = f"📦 {title[:100]}\n\n▫️ Platform: {platform}\n▫️ Size: {filesize_mb:.1f} MB"
+                        is_last = (part_idx == len(doc_paths) - 1)
+                        with open(dp, "rb") as f:
+                            try:
                                 await context.bot.send_document(
                                     chat_id=chat_id,
                                     document=f,
-                                    caption=plain_caption,
-                                    reply_markup=doc_keyboard,
-                                    read_timeout=600,
-                                    write_timeout=600,
+                                    caption=part_caption,
+                                    parse_mode=ParseMode.HTML,
+                                    reply_markup=doc_keyboard if is_last else None,
+                                    read_timeout=1800,
+                                    write_timeout=1800,
                                 )
-                            else:
-                                raise
+                            except Exception as e:
+                                if "parse entities" in str(e).lower():
+                                    f.seek(0)
+                                    await context.bot.send_document(
+                                        chat_id=chat_id,
+                                        document=f,
+                                        caption=plain_caption,
+                                        reply_markup=doc_keyboard if is_last else None,
+                                        read_timeout=1800,
+                                        write_timeout=1800,
+                                    )
+                                else:
+                                    raise
                     analytics.track_download(chat_id, platform, "document")
 
                 # 4. Article / Webpage preview card
@@ -1443,46 +1471,68 @@ async def _run_execute_download(
                 except Exception:
                     pass
 
+                audio_paths: List[Path] = result.get("file_paths") or [file_path]
+                is_split_audio = result.get("is_split", False) and len(audio_paths) > 1
                 try:
-                    with open(file_path, "rb") as f:
-                        await context.bot.send_audio(
-                            chat_id=chat_id,
-                            audio=f,
-                            thumbnail=thumb_handle,
-                            title=title,
-                            performer=uploader,
-                            duration=int(duration) if duration else None,
-                            caption=caption,
-                            parse_mode=ParseMode.HTML,
-                            reply_markup=audio_keyboard,
-                            read_timeout=300,
-                            write_timeout=300,
-                        )
-                except Exception as e:
-                    if "parse entities" in str(e).lower():
+                    for part_idx, ap in enumerate(audio_paths):
+                        part_size_mb = Path(ap).stat().st_size / (1024 * 1024)
+                        if is_split_audio:
+                            part_caption = (
+                                f"🎵 <b>{html.escape(title[:85])}</b> (Part {part_idx + 1}/{len(audio_paths)})\n\n"
+                                f"▫️ <b>Platform:</b> {html.escape(platform)}\n"
+                                f"▫️ <b>Format:</b> MP3 (192 kbps)\n"
+                                f"▫️ <b>Part Size:</b> {part_size_mb:.1f} MB (Total: {filesize_mb:.1f} MB){dur_line}"
+                            )
+                            plain_part_caption = (
+                                f"🎵 {title[:85]} (Part {part_idx + 1}/{len(audio_paths)})\n\n"
+                                f"▫️ Platform: {platform}\n"
+                                f"▫️ Format: MP3 (192 kbps)\n"
+                                f"▫️ Part Size: {part_size_mb:.1f} MB{plain_dur_line}"
+                            )
+                        else:
+                            part_caption = caption
+                            plain_part_caption = (
+                                f"🎵 {title[:100]}\n\n"
+                                f"▫️ Platform: {platform}\n"
+                                f"▫️ Format: MP3 (192 kbps)\n"
+                                f"▫️ Size: {filesize_mb:.1f} MB{plain_dur_line}"
+                            )
                         if thumb_handle and hasattr(thumb_handle, "seek"):
                             thumb_handle.seek(0)
-                        plain_caption = (
-                            f"🎵 {title[:100]}\n\n"
-                            f"▫️ Platform: {platform}\n"
-                            f"▫️ Format: MP3 (192 kbps)\n"
-                            f"▫️ Size: {filesize_mb:.1f} MB{plain_dur_line}"
-                        )
-                        with open(file_path, "rb") as f:
-                            await context.bot.send_audio(
-                                chat_id=chat_id,
-                                audio=f,
-                                thumbnail=thumb_handle,
-                                title=title,
-                                performer=uploader,
-                                duration=int(duration) if duration else None,
-                                caption=plain_caption,
-                                reply_markup=audio_keyboard,
-                                read_timeout=300,
-                                write_timeout=300,
-                            )
-                    else:
-                        raise
+                        try:
+                            with open(ap, "rb") as f:
+                                await context.bot.send_audio(
+                                    chat_id=chat_id,
+                                    audio=f,
+                                    thumbnail=thumb_handle,
+                                    title=f"{title} (Part {part_idx + 1})" if is_split_audio else title,
+                                    performer=uploader,
+                                    duration=int(duration) if (duration and not is_split_audio) else None,
+                                    caption=part_caption,
+                                    parse_mode=ParseMode.HTML,
+                                    reply_markup=audio_keyboard,
+                                    read_timeout=600,
+                                    write_timeout=600,
+                                )
+                        except Exception as e:
+                            if "parse entities" in str(e).lower():
+                                if thumb_handle and hasattr(thumb_handle, "seek"):
+                                    thumb_handle.seek(0)
+                                with open(ap, "rb") as f:
+                                    await context.bot.send_audio(
+                                        chat_id=chat_id,
+                                        audio=f,
+                                        thumbnail=thumb_handle,
+                                        title=f"{title} (Part {part_idx + 1})" if is_split_audio else title,
+                                        performer=uploader,
+                                        duration=int(duration) if (duration and not is_split_audio) else None,
+                                        caption=plain_part_caption,
+                                        reply_markup=audio_keyboard,
+                                        read_timeout=600,
+                                        write_timeout=600,
+                                    )
+                            else:
+                                raise
                 finally:
                     if thumb_handle:
                         thumb_handle.close()

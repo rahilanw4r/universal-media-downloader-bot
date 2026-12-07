@@ -1196,22 +1196,82 @@ class TestDownloader(unittest.TestCase):
                 return resp
 
             with patch("downloader.requests.post", side_effect=mock_post), patch("downloader.requests.get", side_effect=mock_get):
-                # 1. Video fallback when _download_ytdlp raises bot-block error
+                # 1. Video fallback when _download_ytdlp raises bot-block error (mock pytubefix unavailable so Cobalt runs)
                 with patch.object(d, "_download_ytdlp", side_effect=DownloaderError("YouTube blocked")):
-                    vid_res = asyncio.run(d.download_media("https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
-                    self.assertEqual(vid_res["type"], "video")
-                    self.assertEqual(vid_res["title"], "Test YouTube Video")
-                    self.assertEqual(vid_res["uploader"], "TestChannel")
-                    self.assertTrue(Path(vid_res["file_path"]).exists())
+                    with patch.object(d, "_download_youtube_pytubefix", return_value=None):
+                        vid_res = asyncio.run(d.download_media("https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
+                        self.assertEqual(vid_res["type"], "video")
+                        self.assertEqual(vid_res["title"], "Test YouTube Video")
+                        self.assertEqual(vid_res["uploader"], "TestChannel")
+                        self.assertTrue(Path(vid_res["file_path"]).exists())
 
                 # 2. Audio fallback when _run_ytdlp_with_retries fails
                 with patch.object(d, "_run_ytdlp_with_retries", return_value=(None, Exception("Sign in to confirm you're not a bot"))):
-                    aud_res = asyncio.run(d.download_audio("https://youtu.be/dQw4w9WgXcQ"))
-                    self.assertEqual(aud_res["type"], "audio")
-                    self.assertEqual(aud_res["title"], "Test YouTube Video")
-                    self.assertEqual(aud_res["uploader"], "TestChannel")
-                    self.assertTrue(Path(aud_res["file_path"]).exists())
-                    self.assertTrue(Path(aud_res["thumb_file"]).exists())
+                    with patch.object(d, "_download_youtube_pytubefix", return_value=None):
+                        aud_res = asyncio.run(d.download_audio("https://youtu.be/dQw4w9WgXcQ"))
+                        self.assertEqual(aud_res["type"], "audio")
+                        self.assertEqual(aud_res["title"], "Test YouTube Video")
+                        self.assertEqual(aud_res["uploader"], "TestChannel")
+                        self.assertTrue(Path(aud_res["file_path"]).exists())
+                        self.assertTrue(Path(aud_res["thumb_file"]).exists())
+
+    def test_split_file_and_unlimited_document_splitting(self):
+        """Verify oversized non-video documents/archives are split cleanly into sequential parts."""
+        d = MediaDownloader()
+        with tempfile.TemporaryDirectory() as td:
+            big_doc = Path(td) / "archive.zip"
+            big_doc.write_bytes(b"Z" * (2 * 1024 * 1024 + 500))  # ~2 MB
+            parts = d._split_file_into_parts(big_doc, Path(td), target_part_size_mb=0.8)
+            self.assertEqual(len(parts), 3)
+            recombined = b"".join(p.read_bytes() for p in parts)
+            self.assertEqual(recombined, big_doc.read_bytes())
+
+    def test_twitter_syndication_and_threads_detection(self):
+        """Verify Twitter syndication mediaDetails parsing and threads.com detection."""
+        self.assertEqual(detect_platform("https://www.threads.com/@zuck/post/abc123"), "Threads")
+        self.assertEqual(detect_link_type("https://www.threads.com/@zuck/post/abc123"), "social")
+
+        d = MediaDownloader()
+        with tempfile.TemporaryDirectory() as td:
+            syn_json = {
+                "text": "Syndication video test",
+                "user": {"name": "TestAccount", "screen_name": "testacct"},
+                "mediaDetails": [
+                    {
+                        "type": "video",
+                        "media_url_https": "https://pbs.twimg.com/thumb.jpg",
+                        "video_info": {
+                            "duration_millis": 12000,
+                            "variants": [
+                                {"bitrate": 832000, "content_type": "video/mp4", "url": "https://video.twimg.com/v720.mp4"},
+                            ],
+                        },
+                    }
+                ],
+            }
+            mock_api_resp = MagicMock()
+            mock_api_resp.status_code = 200
+            mock_api_resp.json.return_value = syn_json
+
+            mock_vid_resp = MagicMock()
+            mock_vid_resp.status_code = 200
+            mock_vid_resp.iter_content.return_value = [b"mp4bytes"]
+
+            def fake_get(u, *args, **kwargs):
+                if "syndication" in u:
+                    return mock_api_resp
+                if "fxtwitter" in u or "vxtwitter" in u:
+                    r404 = MagicMock()
+                    r404.status_code = 404
+                    return r404
+                return mock_vid_resp
+
+            with patch("requests.get", side_effect=fake_get):
+                res = d._download_twitter("https://x.com/testacct/status/123456789", Path(td))
+                self.assertIsNotNone(res)
+                self.assertEqual(res["type"], "video")
+                self.assertEqual(res["title"], "Syndication video test")
+                self.assertEqual(res["uploader"], "TestAccount")
 
 
 if __name__ == "__main__":
