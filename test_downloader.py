@@ -441,11 +441,30 @@ class TestDownloader(unittest.TestCase):
                 self.assertEqual(len(kb_promo_only.inline_keyboard), 1)
                 self.assertEqual(bot.get_promo_caption_footer(), "")
 
-                # Ensure /start keeps only useful controls (no channel/promo buttons)
-                _, start_kb = bot._build_start_view(DummyTelegramUser(1, "u", "User"), "mybot")
-                start_urls = [btn.url for row in start_kb.inline_keyboard for btn in row if btn.url]
-                self.assertNotIn("https://t.me/ModRepository", start_urls)
-                self.assertNotIn("https://t.me/WallpapersRepository", start_urls)
+                # Ensure /start keeps only useful controls (no channel/promo buttons, no Support label, no public Stats)
+                with patch.object(config, "ADMIN_USER_IDS", {999999}):
+                    _, start_kb = bot._build_start_view(DummyTelegramUser(1, "u", "User"), "mybot")
+                    start_urls = [btn.url for row in start_kb.inline_keyboard for btn in row if btn.url]
+                    start_labels = [btn.text for row in start_kb.inline_keyboard for btn in row]
+                    self.assertNotIn("https://t.me/ModRepository", start_urls)
+                    self.assertNotIn("https://t.me/WallpapersRepository", start_urls)
+                    self.assertIn("💬 Contact Dev", start_labels)
+                    self.assertNotIn("💬 Support", start_labels)
+                    self.assertNotIn("📊 Stats", start_labels)
+
+                    # Non-admin /stats must be blocked cleanly
+                    import asyncio
+                    from unittest.mock import AsyncMock
+                    non_adm_upd = MagicMock()
+                    non_adm_upd.effective_user = DummyTelegramUser(1, "u", "User")
+                    non_adm_upd.effective_chat = MagicMock(type="private", id=1)
+                    non_adm_upd.effective_message = MagicMock()
+                    non_adm_upd.effective_message.reply_text = AsyncMock()
+                    with patch("bot.check_user_auth", new=AsyncMock(return_value=True)):
+                        asyncio.run(bot.stats_command(non_adm_upd, MagicMock()))
+                    non_adm_upd.effective_message.reply_text.assert_called_once()
+                    denied_msg = non_adm_upd.effective_message.reply_text.call_args[0][0]
+                    self.assertIn("Access Denied", denied_msg)
 
             with patch.object(config, "PROMO_CHANNELS_ENABLED", False):
                 self.assertIsNone(bot.get_media_post_keyboard())
