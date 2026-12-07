@@ -272,19 +272,15 @@ def _build_start_view(user, bot_username: str = "") -> Tuple[str, InlineKeyboard
     keyboard = []
     if add_group_url:
         keyboard.append([InlineKeyboardButton("➕ Add to Group", url=add_group_url)])
-    nav_row = [
+    keyboard.append([
         InlineKeyboardButton("📖 Help", callback_data="open_help"),
-        InlineKeyboardButton("🚀 Server", callback_data="open_server"),
         InlineKeyboardButton("ℹ️ About", callback_data="open_about"),
-    ]
-    keyboard.append(nav_row)
+    ])
     contact_row = [InlineKeyboardButton("💬 Contact Dev", url=config.ADMIN_LINK)]
     bmac_url = getattr(config, "BUYMEACOFFEE_URL", "").strip()
     if bmac_url:
         contact_row.append(InlineKeyboardButton("☕ Buy Me a Coffee", url=bmac_url))
     keyboard.append(contact_row)
-    if config.is_admin(user):
-        keyboard.append([InlineKeyboardButton("📊 Admin Stats", callback_data="refresh_stats")])
     return welcome_text, InlineKeyboardMarkup(keyboard)
 
 

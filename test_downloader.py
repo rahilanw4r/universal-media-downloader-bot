@@ -466,6 +466,14 @@ class TestDownloader(unittest.TestCase):
                     self.assertIn("https://buymeacoffee.com/rahilanwar", start_urls)
                     self.assertNotIn("💬 Support", start_labels)
                     self.assertNotIn("📊 Stats", start_labels)
+                    self.assertNotIn("📊 Admin Stats", start_labels)
+                    self.assertNotIn("🚀 Server", start_labels)
+
+                    # Even for admins, /start must not include Server or Stats buttons
+                    _, adm_start_kb = bot._build_start_view(DummyTelegramUser(999999, "admin", "Admin"), "mybot")
+                    adm_start_labels = [btn.text for row in adm_start_kb.inline_keyboard for btn in row]
+                    self.assertNotIn("📊 Admin Stats", adm_start_labels)
+                    self.assertNotIn("🚀 Server", adm_start_labels)
 
                     adm_txt, adm_kb = bot._build_admin_support_view()
                     adm_urls = [btn.url for row in adm_kb.inline_keyboard for btn in row if btn.url]
