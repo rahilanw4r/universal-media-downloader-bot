@@ -73,6 +73,60 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
+_POT_PROVIDER_REGISTERED = False
+
+
+def _register_embedded_botguard_pot_provider() -> bool:
+    """
+    Register an in-process yt-dlp PoTokenProvider backed by pytubefix's local Node BotGuard VM.
+    Generates GVS/Player/Subs PO tokens automatically without an external bgutil server or cookies.
+    """
+    global _POT_PROVIDER_REGISTERED
+    if _POT_PROVIDER_REGISTERED:
+        return True
+    try:
+        from yt_dlp.extractor.youtube.pot import provider as pot_prov, utils as pot_utils
+        from pytubefix.botGuard import bot_guard
+
+        @pot_prov.register_provider
+        class EmbeddedBotGuardPTP(pot_prov.PoTokenProvider):
+            PROVIDER_NAME = "embedded_botguard"
+            PROVIDER_VERSION = "1.0.0"
+            _SUPPORTED_CLIENTS = None
+            _SUPPORTED_CONTEXTS = (
+                pot_prov.PoTokenContext.GVS,
+                pot_prov.PoTokenContext.PLAYER,
+                pot_prov.PoTokenContext.SUBS,
+            )
+            _SUPPORTED_EXTERNAL_REQUEST_FEATURES = None
+
+            def is_available(self) -> bool:
+                return True
+
+            def _real_request_pot(self, request: pot_prov.PoTokenRequest) -> pot_prov.PoTokenResponse:
+                binding, _ = pot_utils.get_webpo_content_binding(request)
+                if not binding:
+                    binding = request.visitor_data or request.video_id
+                if not binding:
+                    raise pot_prov.PoTokenProviderRejectedRequest("No PO-token binding available")
+                token = bot_guard.generate_po_token(binding)
+                if not token:
+                    raise pot_prov.PoTokenProviderError("Empty PO token from BotGuard VM")
+                return pot_prov.PoTokenResponse(po_token=token)
+
+        @pot_prov.register_preference(EmbeddedBotGuardPTP)
+        def _embedded_botguard_pref(provider, request):
+            return 1000
+
+        _POT_PROVIDER_REGISTERED = True
+        return True
+    except Exception as e:
+        logger.debug("Embedded BotGuard PoTokenProvider unavailable: %s", e)
+        return False
+
+
+_register_embedded_botguard_pot_provider()
+
 # Regex pattern to identify URLs in text
 URL_REGEX = re.compile(
     r"(https?://(?:www\.|(?!www))[a-zA-Z0-9][a-zA-Z0-9-]+[a-zA-Z0-9]\.[^\s]{2,}|www\.[a-zA-Z0-9][a-zA-Z0-9-]+[a-zA-Z0-9]\.[^\s]{2,}|https?://[^\s]+)"
@@ -680,6 +734,36 @@ def normalize_youtube_url(url: str) -> str:
         return urlunparse((parsed.scheme, host, parsed.path, "", new_query, ""))
     except Exception:
         return url
+
+
+def extract_youtube_video_id(url: str) -> Optional[str]:
+    """Extract the 11-character YouTube video ID from watch, shorts, live, embed, or youtu.be URLs."""
+    if not url:
+        return None
+    try:
+        candidate = url if url.startswith(("http://", "https://")) else "https://" + url
+        parsed = urlparse(candidate)
+        host = (parsed.netloc or "").lower().split(":")[0]
+        if host.startswith("www."):
+            host = host[4:]
+        qs = parse_qs(parsed.query)
+        if "v" in qs and qs["v"]:
+            vid = qs["v"][0].strip()
+            if re.match(r"^[A-Za-z0-9_-]{11}$", vid):
+                return vid
+        parts = [p for p in parsed.path.split("/") if p]
+        if host == "youtu.be" and parts:
+            vid = parts[0].strip()
+            if re.match(r"^[A-Za-z0-9_-]{11}$", vid):
+                return vid
+        if len(parts) >= 2 and parts[0].lower() in ("shorts", "live", "embed", "v"):
+            vid = parts[1].strip()
+            if re.match(r"^[A-Za-z0-9_-]{11}$", vid):
+                return vid
+        m = re.search(r"(?:v=|youtu\.be/|/(?:shorts|live|embed|v)/)([A-Za-z0-9_-]{11})", url)
+        return m.group(1) if m else None
+    except Exception:
+        return None
 
 
 GITHUB_DOMAINS = (
@@ -1324,6 +1408,10 @@ class MediaDownloader:
             opts["postprocessor_args"] = {
                 "ffmpeg": ["-movflags", "+faststart"],
             }
+
+        yt_proxy = getattr(config, "YOUTUBE_PROXY", "").strip()
+        if yt_proxy and (not target_url or is_youtube_url(target_url)):
+            opts["proxy"] = yt_proxy
 
         # Check for valid cookies file
         cookie_file = getattr(config, "COOKIES_FILE", None)
@@ -4752,10 +4840,9 @@ class MediaDownloader:
             attempts: List[Dict[str, Any]] = []
             if has_cookies:
                 attempts.append({"use_cookies": True, "clients": None, "impersonate": False})
-            # Cookie-less yt-dlp smart default (tv_samsung/visionos/web with EJS, or visionos without JS)
-            attempts.append({"use_cookies": False, "clients": None, "impersonate": False})
-            # Modern 2026 Innertube fallback tiers (avoiding deprecated tv_embedded / PO-locked android/ios)
-            attempts.append({"use_cookies": False, "clients": ["tv_samsung", "visionos", "web_embedded"], "impersonate": False})
+            # Cookie-less yt-dlp smart default (uses embedded_botguard PoTokenProvider + Deno/Node EJS)
+            attempts.append({"use_cookies": False, "clients": ["mweb", "android_vr", "visionos"], "impersonate": False})
+            attempts.append({"use_cookies": False, "clients": ["tv_samsung", "tv_simply", "web_embedded"], "impersonate": False})
             attempts.append({"use_cookies": False, "clients": ["visionos", "tv", "android_vr"], "impersonate": False})
             attempts.append({"use_cookies": False, "clients": ["web_safari", "tv_downgraded", "mweb"], "impersonate": True})
             return attempts
@@ -4799,6 +4886,8 @@ class MediaDownloader:
             "http error",
             "unavailable",
             "formats",
+            "unboundlocalerror",
+            "new_player_ytcfg",
         )
 
         for att_idx, att in enumerate(attempts):
@@ -4901,8 +4990,8 @@ class MediaDownloader:
                 err_lower = str(ytdl_dl_err).lower()
                 if is_youtube_url(url) and any(k in err_lower for k in ("sign in", "bot", "confirm you", "po token", "cookies")):
                     raise DownloaderError(
-                        "YouTube blocked unauthenticated access from this server IP. "
-                        "Upload fresh YouTube cookies via /cookies (or ensure Deno + yt-dlp-ejs are installed)."
+                        "YouTube blocked unauthenticated access from this server IP across all direct and relay engines. "
+                        "Upload fresh YouTube cookies via /cookies or set YOUTUBE_PROXY in environment variables."
                     )
                 raise ytdl_dl_err
 
@@ -5010,6 +5099,346 @@ class MediaDownloader:
             logger.debug("YouTube oEmbed lookup failed: %s", e)
         return meta
 
+    _YOUTUBE_RELAY_CACHE: Dict[str, Tuple[float, List[str]]] = {}
+
+    def _download_youtube_thumbnail(
+        self,
+        thumb_url: Optional[str],
+        temp_dir: Path,
+        prefix: str = "yt_thumb",
+    ) -> Optional[Path]:
+        """Fetch and sanitize a YouTube thumbnail image for Telegram attachment."""
+        if not thumb_url or not requests:
+            return None
+        try:
+            tr = requests.get(thumb_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
+            if tr.status_code == 200 and tr.content:
+                raw_t = temp_dir / f"{prefix}.jpg"
+                raw_t.write_bytes(tr.content)
+                return sanitize_image_file(raw_t) or raw_t
+        except Exception:
+            pass
+        return None
+
+    def _finalize_youtube_audio(
+        self,
+        media_path: Path,
+        temp_dir: Path,
+        title: str = "YouTube Audio",
+        uploader: str = "YouTube",
+        duration: int = 0,
+        thumb_url: Optional[str] = None,
+        thumb_file: Optional[Path] = None,
+    ) -> Dict[str, Any]:
+        """Normalize downloaded YouTube audio to 192k MP3 with metadata, artwork, and size-splitting."""
+        safe_title = re.sub(r'[\\/*?:"<>|]', "", title)[:40].strip() or "youtube_audio"
+        if media_path.suffix.lower() == ".mp3":
+            mp3_path = media_path
+        else:
+            mp3_path = temp_dir / f"{safe_title}.mp3"
+            cmd = [
+                FFMPEG_EXE, "-y", "-i", str(media_path),
+                "-vn", "-acodec", "libmp3lame", "-b:a", "192k",
+                "-metadata", f"title={title}",
+                "-metadata", f"artist={uploader}",
+                str(mp3_path),
+            ]
+            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=300)
+            media_path.unlink(missing_ok=True)
+            if not mp3_path.exists() or mp3_path.stat().st_size < 500:
+                raise ValueError("Converted MP3 file is empty or missing")
+
+        resolved_dur = duration or self._get_file_duration(mp3_path)
+        mp3_path, parts, _, is_split, filesize_mb = self._enforce_size_or_split(
+            mp3_path,
+            temp_dir,
+            duration=resolved_dur,
+            media_type="audio",
+            platform_label="YouTube",
+        )
+        if not thumb_file:
+            thumb_file = self._download_youtube_thumbnail(thumb_url, temp_dir)
+        return {
+            "type": "audio",
+            "file_path": mp3_path,
+            "file_paths": parts,
+            "is_split": is_split,
+            "thumb_file": thumb_file,
+            "dir_path": temp_dir,
+            "title": title,
+            "uploader": uploader,
+            "duration": resolved_dur,
+            "filesize_mb": filesize_mb,
+        }
+
+    def _finalize_youtube_video(
+        self,
+        out_mp4: Path,
+        temp_dir: Path,
+        title: str = "YouTube Video",
+        uploader: str = "YouTube",
+        duration: int = 0,
+        thumb_url: Optional[str] = None,
+        thumb_file: Optional[Path] = None,
+    ) -> Dict[str, Any]:
+        """Apply size-splitting, thumbnail extraction, and build the canonical video result."""
+        resolved_dur = duration or self._get_file_duration(out_mp4)
+        out_mp4, parts, is_comp, is_split, filesize_mb = self._enforce_size_or_split(
+            out_mp4,
+            temp_dir,
+            duration=resolved_dur,
+            media_type="video",
+            platform_label="YouTube",
+        )
+        if not thumb_file:
+            thumb_file = self._extract_video_thumbnail(out_mp4, temp_dir)
+        return {
+            "type": "video",
+            "file_path": out_mp4,
+            "file_paths": parts,
+            "dir_path": temp_dir,
+            "title": title,
+            "uploader": uploader,
+            "duration": resolved_dur,
+            "thumbnail": thumb_url,
+            "thumb_file": thumb_file,
+            "is_compressed": is_comp,
+            "is_split": is_split,
+            "filesize_mb": filesize_mb,
+        }
+
+    def _mux_video_and_audio_tracks(
+        self,
+        video_path: Path,
+        audio_path: Path,
+        out_mp4: Path,
+    ) -> Path:
+        """Mux separate video and audio streams cleanly into fast-start MP4."""
+        audio_codec = "copy" if audio_path.suffix.lower() in (".m4a", ".mp4", ".aac") else "aac"
+        cmd = [
+            FFMPEG_EXE, "-y",
+            "-i", str(video_path),
+            "-i", str(audio_path),
+            "-c:v", "copy",
+            "-c:a", audio_codec,
+            "-movflags", "+faststart",
+            str(out_mp4),
+        ]
+        try:
+            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=600)
+        except Exception:
+            # Re-encode video to H.264/AAC if container copy (e.g., VP9 in MP4) fails
+            fallback_cmd = [
+                FFMPEG_EXE, "-y",
+                "-i", str(video_path),
+                "-i", str(audio_path),
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "22",
+                "-c:a", "aac", "-b:a", "192k",
+                "-movflags", "+faststart",
+                str(out_mp4),
+            ]
+            subprocess.run(fallback_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=900)
+        finally:
+            video_path.unlink(missing_ok=True)
+            audio_path.unlink(missing_ok=True)
+        return out_mp4
+
+    def _download_proxied_media_url(
+        self,
+        stream_url: str,
+        out_path: Path,
+        origin_url: str,
+        progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> bool:
+        """
+        Download a stream via a Piped/Invidious proxy with browser Origin/Referer headers
+        and automatic chunked Range fallback when proxies reject un-ranged GETs.
+        """
+        if not requests or not stream_url:
+            return False
+
+        origin_clean = origin_url.rstrip("/")
+        base_headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36",
+            "Origin": origin_clean,
+            "Referer": origin_clean + "/",
+            "Accept": "*/*",
+        }
+
+        try:
+            with requests.get(stream_url, headers=base_headers, stream=True, timeout=60) as resp:
+                if resp.status_code in (200, 206):
+                    ctype = (resp.headers.get("Content-Type") or "").lower()
+                    if "text/html" in ctype or "application/json" in ctype:
+                        return False
+                    total = int(resp.headers.get("Content-Length", 0) or 0)
+                    downloaded = 0
+                    last_t = time.time()
+                    last_bytes = 0
+                    with open(out_path, "wb") as f:
+                        for chunk in resp.iter_content(chunk_size=STREAM_CHUNK_SIZE):
+                            if not chunk:
+                                continue
+                            f.write(chunk)
+                            downloaded += len(chunk)
+                            cur_t = time.time()
+                            if progress_callback and (cur_t - last_t >= 1.5 or (total and downloaded >= total)):
+                                elapsed = cur_t - last_t
+                                speed = (downloaded - last_bytes) / elapsed if elapsed > 0 else 0
+                                pct = (downloaded / total * 100) if total > 0 else 0
+                                rem = (total - downloaded) if total > 0 else 0
+                                eta = rem / speed if speed > 0 else 0
+                                last_t = cur_t
+                                last_bytes = downloaded
+                                progress_callback({"percent": pct, "downloaded": downloaded, "total": total, "speed": speed, "eta": eta})
+                    if out_path.exists() and out_path.stat().st_size >= 1000:
+                        return True
+                    out_path.unlink(missing_ok=True)
+                    return False
+                if resp.status_code not in (403, 416):
+                    return False
+        except Exception as e:
+            logger.debug("Direct proxied stream failed on %s: %s", stream_url[:80], e)
+            out_path.unlink(missing_ok=True)
+
+        # Chunked HTTP Range fallback (many Piped/Invidious proxies return 206 only with explicit Range)
+        chunk_span = 4 * 1024 * 1024  # 4 MB per range slice
+        offset = 0
+        total_size = 0
+        try:
+            with open(out_path, "wb") as f:
+                for _ in range(1000):
+                    hdrs = dict(base_headers)
+                    hdrs["Range"] = f"bytes={offset}-{offset + chunk_span - 1}"
+                    with requests.get(stream_url, headers=hdrs, stream=True, timeout=45) as resp:
+                        if resp.status_code not in (200, 206):
+                            break
+                        ctype = (resp.headers.get("Content-Type") or "").lower()
+                        if "text/html" in ctype or "application/json" in ctype:
+                            break
+                        cr = resp.headers.get("Content-Range", "")
+                        if "/" in cr:
+                            tail = cr.split("/")[-1].strip()
+                            if tail.isdigit():
+                                total_size = int(tail)
+                        got = 0
+                        for part in resp.iter_content(chunk_size=STREAM_CHUNK_SIZE):
+                            if not part:
+                                continue
+                            f.write(part)
+                            got += len(part)
+                            offset += len(part)
+                        if progress_callback and total_size > 0:
+                            progress_callback({
+                                "percent": min(100.0, offset / total_size * 100),
+                                "downloaded": offset,
+                                "total": total_size,
+                                "speed": 0,
+                                "eta": 0,
+                            })
+                        if got == 0 or resp.status_code == 200:
+                            break
+                        if total_size > 0 and offset >= total_size:
+                            break
+                        if got < chunk_span:
+                            break
+            if out_path.exists() and out_path.stat().st_size >= 1000:
+                return True
+        except Exception as e:
+            logger.debug("Chunked Range download failed on %s: %s", stream_url[:80], e)
+        out_path.unlink(missing_ok=True)
+        return False
+
+    def _get_piped_instances(self) -> List[str]:
+        """Return prioritized Piped API endpoints (custom + vetted + live TeamPiped instances)."""
+        instances: List[str] = []
+        custom = getattr(config, "PIPED_API_URL", "").strip()
+        if custom:
+            instances.append(custom.rstrip("/"))
+        vetted = [
+            "https://api.piped.private.coffee",
+            "https://pipedapi.ducks.party",
+            "https://api.piped.yt",
+            "https://pipedapi.kavin.rocks",
+            "https://piped-api.codespace.cz",
+        ]
+        now = time.time()
+        cached = self._YOUTUBE_RELAY_CACHE.get("piped")
+        if cached and now - cached[0] < 1800:
+            discovered = cached[1]
+        else:
+            discovered: List[str] = []
+            if requests:
+                try:
+                    resp = requests.get(
+                        "https://raw.githubusercontent.com/TeamPiped/documentation/main/content/docs/public-instances/index.md",
+                        timeout=6,
+                    )
+                    if resp.status_code == 200:
+                        found = re.findall(r"https://[a-zA-Z0-9.-]*piped[a-zA-Z0-9.-]*", resp.text)
+                        for u in found:
+                            cu = u.rstrip("/")
+                            if ("api" in cu.lower() or "private.coffee" in cu.lower()) and cu not in discovered:
+                                discovered.append(cu)
+                except Exception:
+                    pass
+            self._YOUTUBE_RELAY_CACHE["piped"] = (now, discovered[:12])
+
+        seen = set()
+        merged: List[str] = []
+        for u in instances + vetted + discovered:
+            norm = u.rstrip("/")
+            if norm and norm not in seen:
+                seen.add(norm)
+                merged.append(norm)
+        return merged[:10]
+
+    def _get_invidious_instances(self) -> List[str]:
+        """Return prioritized Invidious API endpoints with healthy dynamic discovery."""
+        instances: List[str] = []
+        custom = getattr(config, "INVIDIOUS_API_URL", "").strip()
+        if custom:
+            instances.append(custom.rstrip("/"))
+
+        now = time.time()
+        cached = self._YOUTUBE_RELAY_CACHE.get("invidious")
+        if cached and now - cached[0] < 1800:
+            discovered = cached[1]
+        else:
+            discovered: List[str] = []
+            if requests:
+                try:
+                    r = requests.get("https://api.invidious.io/instances.json?sort_by=health", timeout=7)
+                    if r.status_code == 200:
+                        for item in r.json():
+                            if (
+                                isinstance(item, list)
+                                and len(item) > 1
+                                and isinstance(item[1], dict)
+                                and item[1].get("api")
+                                and item[1].get("type") == "https"
+                            ):
+                                uri = (item[1].get("uri") or f"https://{item[0]}").rstrip("/")
+                                if uri not in discovered:
+                                    discovered.append(uri)
+                except Exception:
+                    pass
+            self._YOUTUBE_RELAY_CACHE["invidious"] = (now, discovered[:10])
+
+        vetted = [
+            "https://yt.chocolatemoo53.com",
+            "https://yewtu.be",
+            "https://inv.nadeko.net",
+        ]
+        seen = set()
+        merged: List[str] = []
+        for u in instances + discovered + vetted:
+            norm = u.rstrip("/")
+            if norm and norm not in seen:
+                seen.add(norm)
+                merged.append(norm)
+        return merged[:8]
+
     def _download_youtube_cobalt(
         self,
         url: str,
@@ -5040,105 +5469,296 @@ class MediaDownloader:
         if api_key:
             headers["Authorization"] = f"Api-Key {api_key}"
 
-        payload: Dict[str, Any] = {"url": url}
-        if audio_only:
-            payload.update({"downloadMode": "audio", "audioFormat": "mp3"})
-        else:
-            payload["videoQuality"] = str(resolution) if (resolution and resolution > 0) else "max"
-
         meta = self._get_youtube_oembed_metadata(url)
+        qualities = ["audio"] if audio_only else (
+            [str(resolution), "720"] if (resolution and resolution > 0) else ["max", "1080", "720"]
+        )
 
         for inst in instances:
-            try:
-                resp = requests.post(inst, json=payload, headers=headers, timeout=18)
-                if resp.status_code != 200:
-                    logger.debug("Cobalt YouTube %s returned status %s", inst, resp.status_code)
-                    continue
-                data = resp.json()
-                status = data.get("status")
-                dl_url = data.get("url")
-                if status not in ("redirect", "tunnel") or not dl_url:
-                    continue
+            for qual in qualities:
+                try:
+                    payload: Dict[str, Any] = {"url": url}
+                    if audio_only:
+                        payload.update({"downloadMode": "audio", "audioFormat": "mp3"})
+                    else:
+                        payload["videoQuality"] = qual
 
-                raw_name = data.get("filename") or ("youtube_audio.mp3" if audio_only else "youtube_video.mp4")
-                safe_name = re.sub(r'[\\/*?:"<>|]', "", raw_name).strip()
-                if audio_only and not safe_name.lower().endswith(".mp3"):
-                    safe_name = f"{Path(safe_name).stem or 'youtube_audio'}.mp3"
-                elif not audio_only and Path(safe_name).suffix.lower() not in VIDEO_EXTS:
-                    safe_name = f"{Path(safe_name).stem or 'youtube_video'}.mp4"
+                    resp = requests.post(inst, json=payload, headers=headers, timeout=18)
+                    if resp.status_code != 200:
+                        logger.debug("Cobalt YouTube %s (%s) returned status %s", inst, qual, resp.status_code)
+                        if resp.status_code in (401, 403, 429):
+                            break
+                        continue
+                    data = resp.json()
+                    status = data.get("status")
+                    dl_url = data.get("url")
+                    if status not in ("redirect", "tunnel") or not dl_url:
+                        continue
 
-                out_path = temp_dir / safe_name
-                self._stream_download_file(
-                    dl_url,
-                    out_path,
-                    {"User-Agent": "Mozilla/5.0"},
-                    progress_callback=progress_callback,
-                    timeout=90,
-                )
-                if not out_path.exists() or out_path.stat().st_size < 1000:
-                    continue
+                    raw_name = data.get("filename") or ("youtube_audio.mp3" if audio_only else "youtube_video.mp4")
+                    safe_name = re.sub(r'[\\/*?:"<>|]', "", raw_name).strip()
+                    if audio_only and not safe_name.lower().endswith(".mp3"):
+                        safe_name = f"{Path(safe_name).stem or 'youtube_audio'}.mp3"
+                    elif not audio_only and Path(safe_name).suffix.lower() not in VIDEO_EXTS:
+                        safe_name = f"{Path(safe_name).stem or 'youtube_video'}.mp4"
 
-                if audio_only:
-                    dur = self._get_file_duration(out_path)
-                    out_path, parts, _, is_split, filesize_mb = self._enforce_size_or_split(
+                    out_path = temp_dir / safe_name
+                    self._stream_download_file(
+                        dl_url,
+                        out_path,
+                        {"User-Agent": "Mozilla/5.0"},
+                        progress_callback=progress_callback,
+                        timeout=90,
+                    )
+                    if not out_path.exists() or out_path.stat().st_size < 1000:
+                        out_path.unlink(missing_ok=True)
+                        continue
+
+                    if audio_only:
+                        return self._finalize_youtube_audio(
+                            out_path,
+                            temp_dir,
+                            title=meta["title"],
+                            uploader=meta["uploader"],
+                            thumb_url=meta.get("thumbnail"),
+                        )
+                    return self._finalize_youtube_video(
                         out_path,
                         temp_dir,
-                        duration=dur,
-                        media_type="audio",
-                        platform_label="YouTube",
+                        title=meta["title"],
+                        uploader=meta["uploader"],
+                        thumb_url=meta.get("thumbnail"),
                     )
+                except DownloaderError:
+                    raise
+                except Exception as e:
+                    logger.debug("Cobalt YouTube fallback failed on %s (%s): %s", inst, qual, e)
+                    continue
 
-                    thumb_file = None
-                    if meta.get("thumbnail"):
-                        try:
-                            tr = requests.get(meta["thumbnail"], headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
-                            if tr.status_code == 200 and tr.content:
-                                raw_t = temp_dir / "thumb_raw.jpg"
-                                raw_t.write_bytes(tr.content)
-                                thumb_file = sanitize_image_file(raw_t) or raw_t
-                        except Exception:
-                            thumb_file = None
+        return None
 
-                    return {
-                        "type": "audio",
-                        "file_path": out_path,
-                        "file_paths": parts,
-                        "is_split": is_split,
-                        "thumb_file": thumb_file,
-                        "dir_path": temp_dir,
-                        "title": meta["title"],
-                        "uploader": meta["uploader"],
-                        "duration": dur,
-                        "filesize_mb": filesize_mb,
-                    }
+    def _download_youtube_piped(
+        self,
+        url: str,
+        temp_dir: Path,
+        resolution: Optional[int] = None,
+        audio_only: bool = False,
+        progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Independent federated YouTube engine via Piped API instances.
+        Piped servers extract and proxy streams from their own IPs, bypassing cloud IP blocks.
+        """
+        if not requests:
+            return None
+        vid = extract_youtube_video_id(url)
+        if not vid:
+            return None
 
-                duration = self._get_file_duration(out_path)
-                out_path, parts, is_comp, is_split, filesize_mb = self._enforce_size_or_split(
-                    out_path,
-                    temp_dir,
-                    duration=duration,
-                    media_type="video",
-                    platform_label="YouTube",
+        for base in self._get_piped_instances():
+            try:
+                r = requests.get(
+                    f"{base}/streams/{vid}",
+                    headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
+                    timeout=10,
                 )
-                thumb_file = self._extract_video_thumbnail(out_path, temp_dir)
-                return {
-                    "type": "video",
-                    "file_path": out_path,
-                    "file_paths": parts,
-                    "dir_path": temp_dir,
-                    "title": meta["title"],
-                    "uploader": meta["uploader"],
-                    "duration": duration,
-                    "thumbnail": meta.get("thumbnail"),
-                    "thumb_file": thumb_file,
-                    "is_compressed": is_comp,
-                    "is_split": is_split,
-                    "filesize_mb": filesize_mb,
-                }
+                if r.status_code != 200:
+                    continue
+                data = r.json()
+                title = (data.get("title") or "YouTube Video").strip()
+                uploader = (data.get("uploader") or "YouTube").strip()
+                duration = int(data.get("duration") or 0)
+                thumb_url = data.get("thumbnailUrl")
+                video_streams = [s for s in (data.get("videoStreams") or []) if isinstance(s, dict) and s.get("url")]
+                audio_streams = [s for s in (data.get("audioStreams") or []) if isinstance(s, dict) and s.get("url")]
+
+                def _height_val(s: Dict[str, Any]) -> int:
+                    if isinstance(s.get("height"), int) and s["height"] > 0:
+                        return s["height"]
+                    m = re.search(r"(\d+)p", str(s.get("quality") or ""))
+                    return int(m.group(1)) if m else 0
+
+                if audio_only:
+                    sorted_aud = sorted(
+                        audio_streams,
+                        key=lambda s: (1 if "mp4" in str(s.get("mimeType") or "").lower() else 0, int(s.get("bitrate") or 0)),
+                        reverse=True,
+                    )
+                    for a_item in sorted_aud:
+                        ext = ".m4a" if "mp4" in str(a_item.get("mimeType") or "").lower() else ".webm"
+                        raw_aud = temp_dir / f"piped_aud_{vid}{ext}"
+                        if self._download_proxied_media_url(a_item["url"], raw_aud, base, progress_callback):
+                            return self._finalize_youtube_audio(
+                                raw_aud, temp_dir, title=title, uploader=uploader, duration=duration, thumb_url=thumb_url
+                            )
+                    # Fallback to lowest-res progressive MP4 stream and extract MP3 via FFmpeg
+                    muxed_mp4 = [
+                        s for s in video_streams
+                        if not s.get("videoOnly") and "mp4" in str(s.get("mimeType") or "").lower()
+                    ]
+                    muxed_mp4.sort(key=_height_val)
+                    for v_item in muxed_mp4:
+                        raw_mp4 = temp_dir / f"piped_prog_{vid}.mp4"
+                        if self._download_proxied_media_url(v_item["url"], raw_mp4, base, progress_callback):
+                            return self._finalize_youtube_audio(
+                                raw_mp4, temp_dir, title=title, uploader=uploader, duration=duration, thumb_url=thumb_url
+                            )
+                    continue
+
+                # Video mode: filter adaptive/progressive streams matching requested resolution
+                cap = resolution if (resolution and resolution > 0) else 9999
+                adaptive_mp4 = [
+                    s for s in video_streams
+                    if s.get("videoOnly") and "mp4" in str(s.get("mimeType") or "").lower() and 0 < _height_val(s) <= cap
+                ]
+                adaptive_mp4.sort(key=_height_val, reverse=True)
+                sorted_aud = sorted(
+                    audio_streams,
+                    key=lambda s: (1 if "mp4" in str(s.get("mimeType") or "").lower() else 0, int(s.get("bitrate") or 0)),
+                    reverse=True,
+                )
+
+                if adaptive_mp4 and sorted_aud:
+                    v_item = adaptive_mp4[0]
+                    a_item = sorted_aud[0]
+                    v_raw = temp_dir / f"piped_v_{vid}.mp4"
+                    a_ext = ".m4a" if "mp4" in str(a_item.get("mimeType") or "").lower() else ".webm"
+                    a_raw = temp_dir / f"piped_a_{vid}{a_ext}"
+                    if self._download_proxied_media_url(v_item["url"], v_raw, base, progress_callback) and \
+                       self._download_proxied_media_url(a_item["url"], a_raw, base):
+                        out_mp4 = temp_dir / f"yt_{vid}.mp4"
+                        self._mux_video_and_audio_tracks(v_raw, a_raw, out_mp4)
+                        if out_mp4.exists() and out_mp4.stat().st_size >= 1000:
+                            return self._finalize_youtube_video(
+                                out_mp4, temp_dir, title=title, uploader=uploader, duration=duration, thumb_url=thumb_url
+                            )
+                    v_raw.unlink(missing_ok=True)
+                    a_raw.unlink(missing_ok=True)
+
+                # Progressive MP4 streams (includes Odysee/LBRY MP4 mirror when present)
+                prog_mp4 = [
+                    s for s in video_streams
+                    if not s.get("videoOnly") and "mp4" in str(s.get("mimeType") or "").lower()
+                ]
+                within_cap = [s for s in prog_mp4 if _height_val(s) == 0 or _height_val(s) <= cap]
+                candidates = within_cap or prog_mp4
+                candidates.sort(key=lambda s: (_height_val(s), 0 if "odycdn" in s["url"] else 1), reverse=True)
+                for p_item in candidates:
+                    out_mp4 = temp_dir / f"yt_{vid}.mp4"
+                    if self._download_proxied_media_url(p_item["url"], out_mp4, base, progress_callback):
+                        return self._finalize_youtube_video(
+                            out_mp4, temp_dir, title=title, uploader=uploader, duration=duration, thumb_url=thumb_url
+                        )
             except DownloaderError:
                 raise
             except Exception as e:
-                logger.debug("Cobalt YouTube fallback failed on %s: %s", inst, e)
+                logger.debug("Piped YouTube fallback failed on %s: %s", base, e)
+                continue
+
+        return None
+
+    def _download_youtube_invidious(
+        self,
+        url: str,
+        temp_dir: Path,
+        resolution: Optional[int] = None,
+        audio_only: bool = False,
+        progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Independent federated YouTube engine via Invidious API (local=true stream proxying).
+        All media bytes proxy through the Invidious host rather than the bot server IP.
+        """
+        if not requests:
+            return None
+        vid = extract_youtube_video_id(url)
+        if not vid:
+            return None
+
+        def _abs_url(base: str, raw_u: str) -> str:
+            if not raw_u:
+                return ""
+            if raw_u.startswith("/"):
+                return base.rstrip("/") + raw_u
+            return raw_u
+
+        def _res_num(fmt: Dict[str, Any]) -> int:
+            m = re.search(r"(\d+)p", str(fmt.get("qualityLabel") or fmt.get("quality") or ""))
+            return int(m.group(1)) if m else 0
+
+        for base in self._get_invidious_instances():
+            try:
+                r = requests.get(
+                    f"{base}/api/v1/videos/{vid}?local=true",
+                    headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
+                    timeout=10,
+                )
+                if r.status_code != 200:
+                    continue
+                data = r.json()
+                title = (data.get("title") or "YouTube Video").strip()
+                uploader = (data.get("author") or "YouTube").strip()
+                duration = int(data.get("lengthSeconds") or 0)
+                thumbs = data.get("videoThumbnails") or []
+                thumb_url = thumbs[0].get("url") if thumbs and isinstance(thumbs[0], dict) else None
+
+                adaptive = [f for f in (data.get("adaptiveFormats") or []) if isinstance(f, dict) and f.get("url")]
+                prog = [f for f in (data.get("formatStreams") or []) if isinstance(f, dict) and f.get("url")]
+
+                aud_tracks = sorted(
+                    [f for f in adaptive if "audio/" in str(f.get("type") or "").lower()],
+                    key=lambda f: (1 if "audio/mp4" in str(f.get("type") or "").lower() else 0, int(f.get("bitrate") or 0)),
+                    reverse=True,
+                )
+
+                if audio_only:
+                    for a_item in aud_tracks:
+                        ext = ".m4a" if "mp4" in str(a_item.get("type") or "").lower() else ".webm"
+                        raw_aud = temp_dir / f"inv_aud_{vid}{ext}"
+                        if self._download_proxied_media_url(_abs_url(base, a_item["url"]), raw_aud, base, progress_callback):
+                            return self._finalize_youtube_audio(
+                                raw_aud, temp_dir, title=title, uploader=uploader, duration=duration, thumb_url=thumb_url
+                            )
+                    continue
+
+                cap = resolution if (resolution and resolution > 0) else 9999
+                vid_tracks = [
+                    f for f in adaptive
+                    if "video/mp4" in str(f.get("type") or "").lower() and 0 < _res_num(f) <= cap
+                ]
+                vid_tracks.sort(key=_res_num, reverse=True)
+
+                if vid_tracks and aud_tracks:
+                    v_raw = temp_dir / f"inv_v_{vid}.mp4"
+                    a_item = aud_tracks[0]
+                    a_ext = ".m4a" if "mp4" in str(a_item.get("type") or "").lower() else ".webm"
+                    a_raw = temp_dir / f"inv_a_{vid}{a_ext}"
+                    if self._download_proxied_media_url(_abs_url(base, vid_tracks[0]["url"]), v_raw, base, progress_callback) and \
+                       self._download_proxied_media_url(_abs_url(base, a_item["url"]), a_raw, base):
+                        out_mp4 = temp_dir / f"yt_{vid}.mp4"
+                        self._mux_video_and_audio_tracks(v_raw, a_raw, out_mp4)
+                        if out_mp4.exists() and out_mp4.stat().st_size >= 1000:
+                            return self._finalize_youtube_video(
+                                out_mp4, temp_dir, title=title, uploader=uploader, duration=duration, thumb_url=thumb_url
+                            )
+                    v_raw.unlink(missing_ok=True)
+                    a_raw.unlink(missing_ok=True)
+
+                prog_mp4 = sorted(
+                    [f for f in prog if "mp4" in str(f.get("type") or "").lower() and (_res_num(f) == 0 or _res_num(f) <= cap)],
+                    key=_res_num,
+                    reverse=True,
+                )
+                for p_item in prog_mp4:
+                    out_mp4 = temp_dir / f"yt_{vid}.mp4"
+                    if self._download_proxied_media_url(_abs_url(base, p_item["url"]), out_mp4, base, progress_callback):
+                        return self._finalize_youtube_video(
+                            out_mp4, temp_dir, title=title, uploader=uploader, duration=duration, thumb_url=thumb_url
+                        )
+            except DownloaderError:
+                raise
+            except Exception as e:
+                logger.debug("Invidious YouTube fallback failed on %s: %s", base, e)
                 continue
 
         return None
@@ -5152,13 +5772,36 @@ class MediaDownloader:
         progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> Optional[Dict[str, Any]]:
         """
-        Independent YouTube engine powered by pytubefix (Node 24 BotGuard / PO-token solver).
+        Independent YouTube engine powered by pytubefix with automated Node BotGuard PO-token verifier.
         Serves as a completely separate technology stack from yt-dlp.
         """
         if not PytubeYouTube:
             return None
 
-        clients_to_try = ["ANDROID_VR", "WEB", "IOS", "TV", "WEB_EMBED", "MWEB"]
+        vid = extract_youtube_video_id(url) or "dQw4w9WgXcQ"
+        yt_proxy = getattr(config, "YOUTUBE_PROXY", "").strip()
+        proxies = {"http": yt_proxy, "https": yt_proxy} if yt_proxy else None
+
+        def _auto_po_token_verifier() -> Tuple[str, str]:
+            visitor_data = ""
+            if requests:
+                try:
+                    resp = requests.get("https://www.youtube.com/", headers={"User-Agent": "Mozilla/5.0"}, proxies=proxies, timeout=8)
+                    m = re.search(r'"VISITOR_DATA"\s*:\s*"([^"]+)"', resp.text)
+                    if m:
+                        visitor_data = m.group(1)
+                except Exception:
+                    pass
+            try:
+                from pytubefix.botGuard import bot_guard
+                po_token = bot_guard.generate_po_token(visitor_data or vid)
+            except Exception:
+                po_token = ""
+            return visitor_data, po_token
+
+        po_required_clients = {"WEB", "WEB_EMBED", "WEB_MUSIC", "WEB_SAFARI", "MWEB", "ANDROID"}
+        clients_to_try = ["VISION_OS", "ANDROID_VR", "IOS", "TV_SIMPLY", "MWEB", "WEB_EMBED", "WEB"]
+
         for client in clients_to_try:
             try:
                 def _on_prog(stream, chunk, bytes_remaining):
@@ -5173,58 +5816,32 @@ class MediaDownloader:
                             "eta": 0,
                         })
 
-                yt = PytubeYouTube(url, client=client, on_progress_callback=_on_prog if progress_callback else None)
+                kwargs: Dict[str, Any] = {
+                    "client": client,
+                    "on_progress_callback": _on_prog if progress_callback else None,
+                    "allow_oauth_cache": False,
+                }
+                if proxies:
+                    kwargs["proxies"] = proxies
+                if client in po_required_clients:
+                    kwargs["use_po_token"] = True
+                    kwargs["po_token_verifier"] = _auto_po_token_verifier
+
+                yt = PytubeYouTube(url, **kwargs)
                 title = yt.title or "YouTube Video"
                 author = yt.author or "YouTube"
                 duration = int(yt.length or 0)
                 thumb_url = yt.thumbnail_url
-
-                thumb_file = None
-                if thumb_url and requests:
-                    try:
-                        tr = requests.get(thumb_url, timeout=8)
-                        if tr.status_code == 200 and tr.content:
-                            raw_t = temp_dir / "pytube_thumb.jpg"
-                            raw_t.write_bytes(tr.content)
-                            thumb_file = sanitize_image_file(raw_t) or raw_t
-                    except Exception:
-                        thumb_file = None
 
                 if audio_only:
                     a_stream = yt.streams.get_audio_only()
                     if not a_stream:
                         continue
                     raw_aud = Path(a_stream.download(output_path=str(temp_dir), filename="pytube_raw_aud"))
-                    safe_title = re.sub(r'[\\/*?:"<>|]', '', title)[:40].strip() or 'youtube_audio'
-                    mp3_path = temp_dir / f"{safe_title}.mp3"
-                    cmd = [
-                        FFMPEG_EXE, "-y", "-i", str(raw_aud),
-                        "-vn", "-acodec", "libmp3lame", "-b:a", "192k",
-                        "-metadata", f"title={title}",
-                        "-metadata", f"artist={author}",
-                        str(mp3_path),
-                    ]
-                    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=300)
-                    raw_aud.unlink(missing_ok=True)
-                    if not mp3_path.exists() or mp3_path.stat().st_size < 500:
-                        continue
-                    mp3_path, parts, _, is_split, filesize_mb = self._enforce_size_or_split(
-                        mp3_path, temp_dir, duration=duration, media_type="audio", platform_label="YouTube"
+                    return self._finalize_youtube_audio(
+                        raw_aud, temp_dir, title=title, uploader=author, duration=duration, thumb_url=thumb_url
                     )
-                    return {
-                        "type": "audio",
-                        "file_path": mp3_path,
-                        "file_paths": parts,
-                        "is_split": is_split,
-                        "thumb_file": thumb_file,
-                        "dir_path": temp_dir,
-                        "title": title,
-                        "uploader": author,
-                        "duration": duration or self._get_file_duration(mp3_path),
-                        "filesize_mb": filesize_mb,
-                    }
 
-                # Video mode: prefer adaptive MP4 + best audio muxed losslessly, fallback to progressive
                 v_streams = yt.streams.filter(adaptive=True, file_extension="mp4", only_video=True)
                 if resolution and resolution > 0:
                     filtered = [s for s in v_streams if s.resolution and int(str(s.resolution).rstrip("p")) <= resolution]
@@ -5238,18 +5855,7 @@ class MediaDownloader:
                 if v_stream and a_stream:
                     v_path = Path(v_stream.download(output_path=str(temp_dir), filename="pytube_v.mp4"))
                     a_path = Path(a_stream.download(output_path=str(temp_dir), filename="pytube_a"))
-                    cmd = [
-                        FFMPEG_EXE, "-y",
-                        "-i", str(v_path),
-                        "-i", str(a_path),
-                        "-c:v", "copy",
-                        "-c:a", "aac" if a_path.suffix.lower() not in (".m4a", ".mp4", ".aac") else "copy",
-                        "-movflags", "+faststart",
-                        str(out_mp4),
-                    ]
-                    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=600)
-                    v_path.unlink(missing_ok=True)
-                    a_path.unlink(missing_ok=True)
+                    self._mux_video_and_audio_tracks(v_path, a_path, out_mp4)
                 else:
                     prog_stream = yt.streams.filter(progressive=True, file_extension="mp4").order_by("resolution").desc().first()
                     if not prog_stream:
@@ -5259,25 +5865,9 @@ class MediaDownloader:
                 if not out_mp4.exists() or out_mp4.stat().st_size < 1000:
                     continue
 
-                out_mp4, parts, is_comp, is_split, filesize_mb = self._enforce_size_or_split(
-                    out_mp4, temp_dir, duration=duration, media_type="video", platform_label="YouTube"
+                return self._finalize_youtube_video(
+                    out_mp4, temp_dir, title=title, uploader=author, duration=duration, thumb_url=thumb_url
                 )
-                if not thumb_file:
-                    thumb_file = self._extract_video_thumbnail(out_mp4, temp_dir)
-                return {
-                    "type": "video",
-                    "file_path": out_mp4,
-                    "file_paths": parts,
-                    "dir_path": temp_dir,
-                    "title": title,
-                    "uploader": author,
-                    "duration": duration or self._get_file_duration(out_mp4),
-                    "thumbnail": thumb_url,
-                    "thumb_file": thumb_file,
-                    "is_compressed": is_comp,
-                    "is_split": is_split,
-                    "filesize_mb": filesize_mb,
-                }
             except DownloaderError:
                 raise
             except Exception as e:
@@ -5294,15 +5884,29 @@ class MediaDownloader:
         audio_only: bool = False,
         progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> Optional[Dict[str, Any]]:
-        """Run independent non-yt-dlp YouTube technologies (pytubefix -> Cobalt)."""
-        pt_res = self._download_youtube_pytubefix(
-            url, temp_dir, resolution=resolution, audio_only=audio_only, progress_callback=progress_callback
-        )
-        if pt_res:
-            return pt_res
-        return self._download_youtube_cobalt(
-            url, temp_dir, resolution=resolution, audio_only=audio_only, progress_callback=progress_callback
-        )
+        """
+        Run multi-technology YouTube fallback ladder:
+        1. pytubefix (VISION_OS / ANDROID_VR / Node BotGuard PoToken)
+        2. Cobalt external relay pool
+        3. Piped federated proxy pool (bypasses server IP blocks)
+        4. Invidious federated local=true proxy pool (bypasses server IP blocks)
+        """
+        for engine_fn in (
+            self._download_youtube_pytubefix,
+            self._download_youtube_cobalt,
+            self._download_youtube_piped,
+            self._download_youtube_invidious,
+        ):
+            res = engine_fn(
+                url,
+                temp_dir,
+                resolution=resolution,
+                audio_only=audio_only,
+                progress_callback=progress_callback,
+            )
+            if res:
+                return res
+        return None
 
     async def download_media(
         self,
@@ -5583,8 +6187,8 @@ class MediaDownloader:
             err_lower = str(err).lower()
             if is_youtube_url(url) and any(k in err_lower for k in ("sign in", "bot", "confirm you", "po token", "cookies")):
                 raise DownloaderError(
-                    "YouTube blocked unauthenticated audio extraction from this server IP. "
-                    "Upload fresh YouTube cookies via /cookies (or ensure Deno + yt-dlp-ejs are installed)."
+                    "YouTube blocked unauthenticated audio extraction from this server IP across all direct and relay engines. "
+                    "Upload fresh YouTube cookies via /cookies or set YOUTUBE_PROXY in environment variables."
                 )
             raise DownloaderError(f"Audio download failed: {err}")
 

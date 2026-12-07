@@ -15,6 +15,7 @@ from downloader import (
     is_tiktok_url,
     is_youtube_url,
     normalize_youtube_url,
+    extract_youtube_video_id,
     is_terabox_url,
     extract_terabox_surl,
     is_diskwala_url,
@@ -1272,6 +1273,111 @@ class TestDownloader(unittest.TestCase):
                 self.assertEqual(res["type"], "video")
                 self.assertEqual(res["title"], "Syndication video test")
                 self.assertEqual(res["uploader"], "TestAccount")
+
+    def test_youtube_video_id_and_pot_provider_registration(self):
+        """Verify YouTube ID extraction across watch/shorts/live/youtu.be and BotGuard PoToken registration."""
+        self.assertEqual(extract_youtube_video_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ"), "dQw4w9WgXcQ")
+        self.assertEqual(extract_youtube_video_id("https://youtu.be/jNQXAC9IVRw?t=5"), "jNQXAC9IVRw")
+        self.assertEqual(extract_youtube_video_id("https://www.youtube.com/shorts/aqz-KE-bpKQ?feature=share"), "aqz-KE-bpKQ")
+        self.assertEqual(extract_youtube_video_id("https://www.youtube.com/live/5qap5aO4i9A"), "5qap5aO4i9A")
+        self.assertIsNone(extract_youtube_video_id("https://example.com/watch"))
+
+        from downloader import _register_embedded_botguard_pot_provider
+        self.assertTrue(_register_embedded_botguard_pot_provider())
+
+    def test_youtube_piped_and_invidious_relay_fallbacks_mock(self):
+        """Verify Piped (Range fallback) and Invidious (local=true + Referer) bypass engines."""
+        fake_mp4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 1500
+
+        with tempfile.TemporaryDirectory() as td:
+            d = MediaDownloader(download_dir=Path(td))
+            seen_headers = []
+
+            def fake_get(url, *args, **kwargs):
+                hdrs = kwargs.get("headers") or {}
+                seen_headers.append((url, dict(hdrs)))
+                resp = MagicMock()
+                resp.__enter__ = lambda s: s
+                resp.__exit__ = lambda s, *a: None
+
+                if "/streams/" in url:
+                    resp.status_code = 200
+                    resp.json.return_value = {
+                        "title": "Piped Relay Video",
+                        "uploader": "PipedChannel",
+                        "duration": 19,
+                        "videoStreams": [
+                            {
+                                "quality": "720p",
+                                "mimeType": "video/mp4",
+                                "videoOnly": False,
+                                "url": "https://proxy.piped.example/videoplayback?id=1",
+                            }
+                        ],
+                        "audioStreams": [
+                            {
+                                "quality": "128 kbps",
+                                "mimeType": "audio/mp4",
+                                "bitrate": 128000,
+                                "url": "https://proxy.piped.example/audioplayback?id=1",
+                            }
+                        ],
+                    }
+                    return resp
+
+                if "/api/v1/videos/" in url:
+                    resp.status_code = 200
+                    resp.json.return_value = {
+                        "title": "Invidious Relay Video",
+                        "author": "InvChannel",
+                        "lengthSeconds": 25,
+                        "formatStreams": [
+                            {
+                                "qualityLabel": "720p",
+                                "type": "video/mp4; codecs=\"avc1\"",
+                                "url": "/videoplayback?id=inv1&itag=22&local=true",
+                            }
+                        ],
+                        "adaptiveFormats": [],
+                    }
+                    return resp
+
+                # Simulate proxy rejecting un-ranged GET with 403, then returning 206 on Range request
+                if "proxy.piped.example" in url and "Range" not in hdrs:
+                    resp.status_code = 403
+                    resp.headers = {"Content-Type": "text/plain"}
+                    return resp
+
+                resp.status_code = 206 if "Range" in hdrs else 200
+                resp.headers = {
+                    "Content-Type": "video/mp4",
+                    "Content-Length": str(len(fake_mp4)),
+                    "Content-Range": f"bytes 0-{len(fake_mp4) - 1}/{len(fake_mp4)}",
+                }
+                resp.iter_content = lambda chunk_size=0: [fake_mp4]
+                return resp
+
+            with patch.object(d, "_get_piped_instances", return_value=["https://api.piped.example"]), \
+                 patch.object(d, "_get_invidious_instances", return_value=["https://inv.example"]), \
+                 patch("downloader.requests.get", side_effect=fake_get):
+
+                # 1. Cascading fallback skips failing pytubefix & Cobalt -> succeeds via Piped with Range retry
+                with patch.object(d, "_download_youtube_pytubefix", return_value=None), \
+                     patch.object(d, "_download_youtube_cobalt", return_value=None):
+                    piped_res = d._download_youtube_fallbacks("https://www.youtube.com/watch?v=jNQXAC9IVRw", Path(td))
+                    self.assertIsNotNone(piped_res)
+                    self.assertEqual(piped_res["type"], "video")
+                    self.assertEqual(piped_res["title"], "Piped Relay Video")
+                    self.assertTrue(Path(piped_res["file_path"]).exists())
+
+                # 2. If Piped also unavailable -> succeeds via Invidious with Origin/Referer headers
+                inv_res = d._download_youtube_invidious("https://www.youtube.com/watch?v=jNQXAC9IVRw", Path(td))
+                self.assertIsNotNone(inv_res)
+                self.assertEqual(inv_res["type"], "video")
+                self.assertEqual(inv_res["title"], "Invidious Relay Video")
+                inv_dl_hdrs = [h for u, h in seen_headers if "inv.example/videoplayback" in u]
+                self.assertTrue(inv_dl_hdrs)
+                self.assertEqual(inv_dl_hdrs[0].get("Referer"), "https://inv.example/")
 
 
 if __name__ == "__main__":

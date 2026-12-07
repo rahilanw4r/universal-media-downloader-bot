@@ -36,6 +36,11 @@ DISKWALA_API_URL = os.getenv("DISKWALA_API_URL", "").strip()
 COBALT_API_URL = os.getenv("COBALT_API_URL", "").strip()
 COBALT_API_KEY = os.getenv("COBALT_API_KEY", "").strip()
 
+# Optional external proxy & custom federated relay endpoints for YouTube IP bypass
+YOUTUBE_PROXY = (os.getenv("YOUTUBE_PROXY", "") or os.getenv("PROXY_URL", "")).strip()
+PIPED_API_URL = os.getenv("PIPED_API_URL", "").strip()
+INVIDIOUS_API_URL = os.getenv("INVIDIOUS_API_URL", "").strip()
+
 # Admin contact information
 ADMIN_USERNAME = "@RahilAnw4r"
 ADMIN_LINK = "https://t.me/RahilAnw4r"
