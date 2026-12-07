@@ -439,12 +439,13 @@ class TestDownloader(unittest.TestCase):
                 kb_promo_only = bot.get_media_post_keyboard()
                 self.assertIsNotNone(kb_promo_only)
                 self.assertEqual(len(kb_promo_only.inline_keyboard), 1)
-                self.assertIn("Explore More", bot.get_promo_caption_footer())
+                self.assertEqual(bot.get_promo_caption_footer(), "")
 
-                ch_txt, ch_kb = bot._build_channels_view()
-                self.assertIn("@ModRepository", ch_txt)
-                self.assertIn("@WallpapersRepository", ch_txt)
-                self.assertTrue(len(ch_kb.inline_keyboard) >= 2)
+                # Ensure /start keeps only useful controls (no channel/promo buttons)
+                _, start_kb = bot._build_start_view(DummyTelegramUser(1, "u", "User"), "mybot")
+                start_urls = [btn.url for row in start_kb.inline_keyboard for btn in row if btn.url]
+                self.assertNotIn("https://t.me/ModRepository", start_urls)
+                self.assertNotIn("https://t.me/WallpapersRepository", start_urls)
 
             with patch.object(config, "PROMO_CHANNELS_ENABLED", False):
                 self.assertIsNone(bot.get_media_post_keyboard())

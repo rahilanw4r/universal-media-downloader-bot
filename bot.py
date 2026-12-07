@@ -253,45 +253,32 @@ async def check_user_auth(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 
 def _build_start_view(user, bot_username: str = "") -> Tuple[str, InlineKeyboardMarkup]:
-    """Build rich /start greeting card and interactive navigation buttons."""
+    """Build a crisp, focused /start greeting and clean utility button grid."""
     add_group_url = f"https://t.me/{bot_username}?startgroup=true" if bot_username else None
-    active_max = config.get_max_upload_mb()
-    mode_tag = "🚀 2,000 MB Local Bot API" if active_max >= 1000 else "☁️ Cloud API (Auto-Split Active)"
     first_name = html.escape(getattr(user, "first_name", None) or "there")
 
     welcome_text = (
-        f"👋 <b>Hello, {first_name}!</b>\n\n"
-        f"Welcome to <b>Universal Media Downloader</b> <code>v{config.BOT_VERSION}</code> ⚡\n"
-        "Download videos, audio, 50-item carousels, documents, and HD avatars in <b>100% original quality</b> from "
-        "<b>YouTube, Instagram, TikTok, X (Twitter), Reddit, Threads, TeraBox, DiskWala, Pinterest, GitHub</b> & 1,000+ sites.\n\n"
-        f"⚙️ <b>Engine Mode:</b> <code>{mode_tag}</code>\n"
-        "👥 <b>Group Ready:</b> Add me to any group chat or reply with <code>/dl</code>, <code>/mp3</code>, or <code>/pfp</code>!\n\n"
-        "📌 <b>Quick Commands:</b>\n"
-        "• <b>Send any link(s)</b> — Instant original-quality download (up to 3 links/msg)\n"
-        "• <code>/dl [720|1080] &lt;link&gt;</code> — Download via command or specific resolution\n"
-        "• <code>/mp3 &lt;link&gt;</code> — Extract 192 kbps MP3 with album artwork\n"
-        "• <code>/pfp &lt;user or link&gt;</code> — Full-resolution profile avatar across 8+ platforms\n"
-        "• <code>/stop</code> — Cancel active downloads & clear sessions\n"
-        "• <code>/channels</code> — Mod APKs, 4K Wallpapers & Community channels\n"
-        "• <code>/server</code> • <code>/stats</code> • <code>/ping</code> • <code>/help</code>\n\n"
-        f"💬 <b>Community:</b> <a href=\"https://t.me/BootScreenCommunity\">@BootScreenCommunity</a> • "
-        f"👑 <b>Dev:</b> <a href=\"{config.ADMIN_LINK}\">{config.ADMIN_USERNAME}</a>"
+        f"👋 <b>Hi, {first_name}!</b>\n\n"
+        "Send any link from <b>YouTube, Instagram, TikTok, X, Reddit, Threads, Pinterest, TeraBox, DiskWala</b> "
+        "or <b>GitHub</b> to download in full original quality.\n\n"
+        "⚡ <b>Quick Commands</b>\n"
+        "• <code>/dl [720|1080] &lt;link&gt;</code> — Download via command or resolution\n"
+        "• <code>/mp3 &lt;link&gt;</code> — Extract 192k MP3 audio\n"
+        "• <code>/pfp &lt;user|link&gt;</code> — Download HD profile photo\n"
+        "• <code>/stop</code> — Cancel active downloads\n\n"
+        "💡 <i>Works in group chats and when replying to links!</i>"
     )
 
     keyboard = []
     if add_group_url:
-        keyboard.append([InlineKeyboardButton("➕ Add Me to Your Group", url=add_group_url)])
+        keyboard.append([InlineKeyboardButton("➕ Add to Group", url=add_group_url)])
     keyboard.append([
-        InlineKeyboardButton("📖 User Guide", callback_data="open_help"),
-        InlineKeyboardButton("🚀 Server & Limits", callback_data="open_server"),
+        InlineKeyboardButton("📖 Help & Guide", callback_data="open_help"),
+        InlineKeyboardButton("🚀 Server Status", callback_data="open_server"),
     ])
-    promo_row = get_promo_buttons_row()
-    if promo_row:
-        keyboard.append(promo_row)
     keyboard.append([
-        InlineKeyboardButton("🌟 All Channels", callback_data="open_channels"),
         InlineKeyboardButton("📊 Stats", callback_data="refresh_stats"),
-        InlineKeyboardButton("💬 Admin", callback_data="open_admin"),
+        InlineKeyboardButton("💬 Support", url=config.ADMIN_LINK),
     ])
     return welcome_text, InlineKeyboardMarkup(keyboard)
 
@@ -343,29 +330,20 @@ def _build_help_view(user) -> Tuple[str, InlineKeyboardMarkup]:
         "• <code>/stop</code> — Cancel active downloads & clear sessions\n"
         "• <code>/ping</code> — Check latency, uptime & concurrency slots\n"
         "• <code>/server</code> — Inspect 2 GB Local Bot API / Cloud API mode\n"
-        "• <code>/channels</code> — Explore official Mod APK & 4K Wallpaper channels\n"
         "• <code>/stats</code> — View download analytics\n"
         "• <code>/about</code> — Architecture & version info\n"
         "• <code>/admin</code> — Developer contact & support\n"
         f"{admin_section}\n"
-        f"💬 <b>Community:</b> <a href=\"https://t.me/BootScreenCommunity\">@BootScreenCommunity</a> • "
-        f"👑 <b>Dev:</b> <a href=\"{config.ADMIN_LINK}\">{config.ADMIN_USERNAME}</a>"
+        f"👑 <b>Developer:</b> <a href=\"{config.ADMIN_LINK}\">{config.ADMIN_USERNAME}</a>"
     )
 
-    rows = [
+    keyboard = InlineKeyboardMarkup([
         [
             InlineKeyboardButton("🏠 Main Menu", callback_data="open_start"),
             InlineKeyboardButton("🚀 Server Status", callback_data="open_server"),
-        ]
-    ]
-    promo_row = get_promo_buttons_row()
-    if promo_row:
-        rows.append(promo_row)
-    rows.append([
-        InlineKeyboardButton("🌟 Channel Network", callback_data="open_channels"),
-        InlineKeyboardButton("💬 Chat with Admin", url=config.ADMIN_LINK),
+        ],
+        [InlineKeyboardButton("💬 Chat with Admin", url=config.ADMIN_LINK)],
     ])
-    keyboard = InlineKeyboardMarkup(rows)
     return help_text, keyboard
 
 
@@ -378,60 +356,6 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     await update.effective_message.reply_text(
         help_text,
         reply_markup=reply_markup,
-        parse_mode=ParseMode.HTML,
-        disable_web_page_preview=True,
-    )
-
-
-def _build_channels_view() -> Tuple[str, InlineKeyboardMarkup]:
-    """Build curated channel promotion showcase with Mod APKs, 4K Wallpapers, Updates & Community."""
-    mod_handle = getattr(config, "MOD_APK_CHANNEL", "").strip()
-    wall_handle = getattr(config, "WALLPAPER_CHANNEL", "").strip()
-    comm_handle = getattr(config, "COMMUNITY_CHANNEL", "").strip()
-    upd_handle = getattr(config, "UPDATES_CHANNEL", "").strip()
-
-    lines = [
-        "🌟 <b>Official Channel Network</b>",
-        "━━━━━━━━━━━━━━━━━━━━━━━━━━━\n",
-        "Unlock our curated Telegram ecosystem for daily apps, setups, and bot updates:\n",
-    ]
-    if mod_handle:
-        lines.append(f"📱 <b>Mod APKs & Unlocked Apps:</b> @{html.escape(mod_handle)}\n  <i>Verified ad-free, patched & premium Android builds</i>")
-    if wall_handle:
-        lines.append(f"🖼️ <b>4K & AMOLED Wallpapers:</b> @{html.escape(wall_handle)}\n  <i>Hand-picked ultra-HD mobile & desktop artwork</i>")
-    if upd_handle and upd_handle.lower() not in ("none", "off", "false", "disable", "disabled"):
-        lines.append(f"📢 <b>Official Updates Channel:</b> @{html.escape(upd_handle)}\n  <i>Feature releases, announcements & changelogs</i>")
-    if comm_handle:
-        lines.append(f"💬 <b>Community Discussion:</b> @{html.escape(comm_handle)}\n  <i>Support, link requests & user feedback</i>")
-    lines.append("\n👇 <i>Tap any button below to join!</i>")
-
-    rows = []
-    promo_row = get_promo_buttons_row()
-    if promo_row:
-        rows.append(promo_row)
-    network_row = []
-    if getattr(config, "UPDATES_CHANNEL_URL", ""):
-        network_row.append(InlineKeyboardButton("📢 Updates Channel", url=config.UPDATES_CHANNEL_URL))
-    if getattr(config, "COMMUNITY_CHANNEL_URL", ""):
-        network_row.append(InlineKeyboardButton("💬 Community Chat", url=config.COMMUNITY_CHANNEL_URL))
-    if network_row:
-        rows.append(network_row)
-    rows.append([
-        InlineKeyboardButton("🏠 Main Menu", callback_data="open_start"),
-        InlineKeyboardButton("💬 Contact Developer", url=config.ADMIN_LINK),
-    ])
-    return "\n".join(lines), InlineKeyboardMarkup(rows)
-
-
-async def channels_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /channels and /explore commands to showcase Mod APK, Wallpaper & Community channels."""
-    if not await check_user_auth(update, context):
-        return
-
-    text, keyboard = _build_channels_view()
-    await update.effective_message.reply_text(
-        text,
-        reply_markup=keyboard,
         parse_mode=ParseMode.HTML,
         disable_web_page_preview=True,
     )
@@ -492,14 +416,10 @@ async def about_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         row.append(InlineKeyboardButton("📜 Changelog", callback_data="show_changelog"))
     row.append(InlineKeyboardButton("🚀 Server", callback_data="open_server"))
     row.append(InlineKeyboardButton("💬 Admin", url=config.ADMIN_LINK))
-    rows = [row]
-    promo_row = get_promo_buttons_row()
-    if promo_row:
-        rows.append(promo_row)
 
     await update.effective_message.reply_text(
         about_text,
-        reply_markup=InlineKeyboardMarkup(rows),
+        reply_markup=InlineKeyboardMarkup([row]),
         parse_mode=ParseMode.HTML,
         disable_web_page_preview=True,
     )
@@ -549,15 +469,9 @@ def _build_stats_view(user) -> tuple[str, InlineKeyboardMarkup]:
         ])
     else:
         text = analytics.format_public_dashboard()
-        rows = []
-        promo_row = get_promo_buttons_row()
-        if promo_row:
-            rows.append(promo_row)
-        rows.append([
-            InlineKeyboardButton("🌟 All Channels", callback_data="open_channels"),
-            InlineKeyboardButton("💬 Contact Admin", url=config.ADMIN_LINK),
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("💬 Contact Admin", url=config.ADMIN_LINK)]
         ])
-        keyboard = InlineKeyboardMarkup(rows)
     return text, keyboard
 
 
@@ -697,18 +611,8 @@ def get_promo_buttons_row() -> List[InlineKeyboardButton]:
 
 
 def get_promo_caption_footer() -> str:
-    """Build tasteful promotional footer for delivered media captions when enabled."""
-    if not getattr(config, "PROMO_CHANNELS_ENABLED", False):
-        return ""
-    links: List[str] = []
-    if getattr(config, "MOD_APK_URL", "") and getattr(config, "MOD_APK_CHANNEL", ""):
-        links.append(f"📱 <a href=\"{config.MOD_APK_URL}\">Mod APKs</a>")
-    if getattr(config, "WALLPAPER_URL", "") and getattr(config, "WALLPAPER_CHANNEL", ""):
-        links.append(f"🖼️ <a href=\"{config.WALLPAPER_URL}\">4K Wallpapers</a>")
-    if not links:
-        return ""
-    joined = " • ".join(links)
-    return f"\n\n✨ <b>Explore More:</b> {joined}"
+    """Keep delivered media captions clean (promo links are rendered as inline buttons instead)."""
+    return ""
 
 
 def get_media_post_keyboard(
@@ -1939,10 +1843,6 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
         await server_status_command(update, context)
         return
 
-    if data == "open_channels":
-        await channels_command(update, context)
-        return
-
     # 3. Refresh Analytics Dashboard
     if data == "refresh_stats":
         text, keyboard = _build_stats_view(update.effective_user)
@@ -2431,7 +2331,6 @@ async def post_init(application: Application) -> None:
         BotCommand("mp3", "Extract MP3 audio (192kbps)"),
         BotCommand("pfp", "Download HD profile picture / avatar"),
         BotCommand("stop", "Stop active downloads & clear sessions"),
-        BotCommand("channels", "Explore Mod APK & 4K Wallpaper channels"),
         BotCommand("ping", "Check bot latency & server status"),
         BotCommand("server", "Check API limits & engine mode"),
         BotCommand("stats", "View download analytics"),
@@ -2589,8 +2488,6 @@ def main():
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("dl", download_command))
     app.add_handler(CommandHandler("download", download_command))
-    app.add_handler(CommandHandler("channels", channels_command))
-    app.add_handler(CommandHandler("explore", channels_command))
     app.add_handler(CommandHandler("server", server_status_command))
     app.add_handler(CommandHandler("api", server_status_command))
     app.add_handler(CommandHandler("admin", admin_command))
