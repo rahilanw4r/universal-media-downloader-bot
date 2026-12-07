@@ -2,24 +2,24 @@
 
 # ⚡ Universal Media Downloader Bot
 
-**A high-performance, modular Telegram bot for downloading media in 100% full original quality from 1,000+ platforms.**
+**An advanced, multi-engine Telegram bot for downloading videos, audio, carousels, documents, and HD avatars in full original quality from 1,000+ platforms — with cookie-less YouTube datacenter IP bypass and automatic multi-part splitting.**
 
 [![Release](https://img.shields.io/badge/Release-v2.10.0-blue.svg?style=for-the-badge)](CHANGELOG.md)
-[![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
-[![License](https://img.shields.io/badge/License-MIT-green.svg?style=for-the-badge)](LICENSE)
+[![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
+[![Tests](https://img.shields.io/badge/Tests-50%20Passed-brightgreen.svg?style=for-the-badge)](test_downloader.py)
 [![Telegram Bot API](https://img.shields.io/badge/Telegram_Bot_API-21.0%2B-2CA5E0.svg?style=for-the-badge&logo=telegram&logoColor=white)](https://github.com/python-telegram-bot/python-telegram-bot)
-[![Tests](https://img.shields.io/badge/Tests-48%20Passed-brightgreen.svg?style=for-the-badge)](test_downloader.py)
 [![Docker](https://img.shields.io/badge/Docker-Ready-2496ED.svg?style=for-the-badge&logo=docker&logoColor=white)](docker-compose.yml)
+[![License](https://img.shields.io/badge/License-MIT-green.svg?style=for-the-badge)](LICENSE)
 
 <p align="center">
-  <a href="#-key-features">Key Features</a> •
-  <a href="#-supported-platforms">Supported Platforms</a> •
-  <a href="#-architecture">Architecture</a> •
+  <a href="#-key-capabilities">Capabilities</a> •
+  <a href="#-youtube-datacenter-bypass-stack">YouTube Bypass</a> •
+  <a href="#-supported-platforms">Platforms</a> •
+  <a href="#-system-architecture">Architecture</a> •
   <a href="#-quick-start">Quick Start</a> •
-  <a href="#-configuration">Configuration</a> •
+  <a href="#-configuration-reference">Configuration</a> •
   <a href="#-commands">Commands</a> •
-  <a href="#-production-deployment">Deployment</a> •
-  <a href="#-license">License</a>
+  <a href="#-production-deployment">Deployment</a>
 </p>
 
 </div>
@@ -28,78 +28,90 @@
 
 ## 🌟 Overview
 
-**Universal Media Downloader** is an enterprise-grade Telegram bot engineered for ultra-fast, lossless media downloads. Whether extracting 4K videos from YouTube, multi-slide carousels from Instagram, direct streams from TeraBox and DiskWala, or watermark-free TikTok clips, the bot preserves **100% original quality** without unnecessary re-encoding or artificial quality downscaling.
+**Universal Media Downloader** is engineered for reliability under real-world hosting constraints. Unlike single-wrapper bots that break when YouTube throttles cloud IPs or fail on 50+ MB Telegram upload limits, it combines **specialized platform APIs**, an **in-process Node 24 BotGuard PO-token solver**, **federated proxy relays (Piped, Invidious, Cobalt)**, and **lossless FFmpeg/binary chunk splitting**.
 
-Equipped with support for self-hosted `telegram-bot-api`, it shatters the default 50 MB cloud limit to deliver files up to **2,000 MB (2 GB)** with seamless FFmpeg stream-copy auto-splitting for oversized media.
-
-```
-┌────────────────────────────────────────────────────────┐
-│  🎬 Video Title Here                                   │
-│                                                        │
-│  ▫️ Platform: YouTube                                  │
-│  ▫️ Size: 48.2 MB                                      │
-│  ▫️ Duration: 05:32                                    │
-├────────────────────────────────────────────────────────┤
-│  [ 🎵 Extract MP3 Audio ]                              │
-└────────────────────────────────────────────────────────┘
-```
+* **Zero artificial media ceilings:** Oversized videos, MP3 tracks, archives/documents, and up to 50-item carousels are automatically split or batched rather than rejected.
+* **Resilient on cloud & shared hosts:** Works out of the box on Render, Railway, Koyeb, Docker, and VPS servers with dynamic `$PORT` health checks and non-blocking async workers.
+* **Live interactive UX:** Streamed progress bars (speed + ETA), inline resolution & format pickers (`Full HD File`, `Extract MP3 Audio`), and instant `/stop` task cancellation.
 
 ---
 
-## ✨ Key Features
+## ✨ Key Capabilities
 
-| Feature | Description |
+| Capability | Technical Implementation |
 |---|---|
-| 💎 **100% Full Original Quality** | Media is always fetched at highest available native resolution and bitrate without lossy transcoding. |
-| 🚀 **Up to 2 GB File Delivery** | Seamless integration with self-hosted `telegram-bot-api` unlocks 2,000 MB file uploads. |
-| 👤 **HD Profile Downloader** | Download full-resolution profile avatars from Instagram, TikTok, X, GitHub, Telegram, YouTube, Reddit, and Threads via `/pfp`, profile link, or `@handle`. |
-| ✂️ **Lossless Auto-Splitting** | Videos exceeding upload limits are automatically sliced into sequential parts using FFmpeg stream-copy (`-c copy`) in seconds. |
-| 🎵 **Instant MP3 Extraction** | Convert any video link into a pristine 192 kbps MP3 with embedded album artwork via `/mp3` or inline button. |
-| 👥 **Native Group Chat Support** | Add to any Telegram group; automatically monitors and delivers media links shared by members. |
-| 🔄 **Multi-Tier Resolvers** | Intelligent failover across dedicated APIs, `gallery-dl`, `instaloader`, and `yt-dlp` guarantees industry-leading success rates. |
-| 🛡️ **Privacy & Security First** | Zero logging of sensitive user data, private tokens, or credentials. Cookies can be securely reloaded on the fly. |
-| ⚡ **Live Download Progress** | Real-time progress bars with download speed, ETA, and instant task cancellation via `/stop`. |
+| 🛡️ **5-Engine Cookie-Less YouTube Stack** | `yt-dlp` (+ `EmbeddedBotGuardPTP` & Deno/Node EJS) → `pytubefix` → `Cobalt` → `Piped` Federated Proxy → `Invidious local=true` Proxy |
+| 🚀 **Up to 2,000 MB (2 GB) Uploads** | Auto-detects or manages self-hosted `telegram-bot-api` (`LOCAL_BOT_API_URL` + zero-copy local mode) |
+| ✂️ **Universal Size-Limit Removal** | Auto-splits oversized **videos** (`-c copy` keyframes), **audio** (MP3/M4A segments), **documents/archives** (chunked `.part001+`), and **50-item albums** (10-item Telegram batches) |
+| 📸 **Deep Instagram & Social Recovery** | SaveInsta JWT decoding + Cobalt fallback + `Instaloader` + `gallery-dl` for Reels, Stories, single posts, and carousels |
+| 🐦 **Resilient X (Twitter) Extraction** | Expands `t.co` links; cascades through `fxTwitter`, `vxTwitter`, Twitter Syndication `mediaDetails`, and `yt-dlp` (with video-to-MP3 support) |
+| 👤 **HD Profile & Avatar Downloader** | Resolves full-resolution profile pictures across Instagram, TikTok, X, GitHub, Telegram, YouTube, Reddit, and Threads via `/pfp`, link, or `@username` |
+| 📊 **SQLite WAL Telemetry** | Non-blocking concurrent download counters, per-platform breakdowns, daily/weekly activity metrics, and user registry at `data/bot.db` |
+| ⚡ **Smart Cache & Hygiene** | Automatic startup purge of stale temp folders (`>2h`), background cleanup after delivery, and `/clean` admin command |
+
+---
+
+## 🔓 YouTube Datacenter Bypass Stack
+
+Cloud hosts (Render, AWS, GCP) commonly receive *"Sign in to confirm you're not a bot"* from YouTube's Innertube edge. This bot defeats that automatically without requiring cookies:
+
+```mermaid
+flowchart LR
+    U["📺 YouTube / Shorts / Music URL"] --> N["URL Normalizer + Video ID Extractor"]
+    N --> E1["1️⃣ yt-dlp + EmbeddedBotGuardPTP + Deno/Node EJS"]
+    E1 -->|"Blocked / Failed"| E2["2️⃣ pytubefix (VISION_OS, ANDROID_VR, Web BotGuard PO Token)"]
+    E2 -->|"IP Blocked"| E3["3️⃣ Cobalt External Relay Pool"]
+    E3 -->|"Unavailable / Login Req"| E4["4️⃣ Piped Federated Proxy (chunked Range + Origin/Referer)"]
+    E4 -->|"Unavailable"| E5["5️⃣ Invidious local=true Proxy (api.invidious.io dynamic nodes)"]
+    E1 & E2 & E3 & E4 & E5 --> OUT["✅ Native MP4 Mux (+faststart) or 192k MP3"]
+```
+
+1. **In-Process BotGuard PO-Token Provider (`EmbeddedBotGuardPTP`):** Registered inside `yt-dlp`'s native POT plugin pipeline using `pytubefix`'s Node 24 BotGuard VM — supplies `GVS`, `PLAYER`, and `SUBS` tokens automatically with no external sidecar server.
+2. **Federated Proxy Relays (`Piped` + `Invidious local=true` + `Cobalt`):** When YouTube blacklists the host's IP range altogether, media streams are extracted and fetched through federated relay nodes with automatic `Origin`/`Referer` headers and chunked HTTP `Range` recovery.
+3. **Optional Network Overrides:** Supply `YOUTUBE_PROXY`, `PIPED_API_URL`, `INVIDIOUS_API_URL`, or `COBALT_API_URL` (+ `COBALT_API_KEY`) in `.env` at any time without code edits.
 
 ---
 
 ## 🌐 Supported Platforms
 
-| Platform | Supported Formats | Engine / Extractor | Highlights |
+| Platform | Content Types | Extraction Stack | Highlights |
 |---|---|---|---|
-| **YouTube** | Videos, Shorts, Livestreams, Audio | `yt-dlp` | Full native quality up to 4K / 60fps; 192k MP3 audio |
-| **Instagram** | Reels, Posts, Stories, Multi-item Carousels | `instaloader` + `gallery-dl` | High-res carousel albums, original audio track retention |
-| **TikTok** | Videos, Audio, Slideshows | `yt-dlp` | 100% clean video stream with no watermark |
-| **X (Twitter)** | Videos, Clips, GIFs | `fxTwitter` / `vxTwitter` API | Ultra-fast direct API extraction |
-| **TeraBox** | Shared files, video links (`terabox.app`, `1024tera.com`, etc.) | Direct Stream Gateway | Direct download stream resolution with `NDUS` cookie support |
-| **DiskWala** | Shared files & streams (`diskwala.com`, `/app`, `/s`, `/c`) | Custom Resolver API | High-speed direct streaming and multi-part handling |
-| **Reddit** | Videos, Clips, Gifs, Audio (`v.redd.it`) | Native API + `yt-dlp` | Automatic DASH video + audio stream synchronization |
-| **Pinterest** | Video pins, image pins, idea pins | `pinterest-downloader` + Scraper | Highest resolution video extraction with image fallback |
-| **Facebook** | Reels, public watch videos, clips | `yt-dlp` | Direct HD MP4 video streams |
-| **1,000+ Others** | Vimeo, Twitch clips, SoundCloud, Dailymotion, etc. | `yt-dlp` | Universal compatibility across all yt-dlp supported sites |
+| **YouTube & YT Music** | Videos, Shorts, Live VODs, Audio | `yt-dlp` + BotGuard POT, `pytubefix`, `Cobalt`, `Piped`, `Invidious` | Native up to 4K/60fps MP4 (`+faststart`), 192k MP3 with artwork |
+| **Instagram** | Reels, Posts, Carousels, Stories | SaveInsta + Cobalt + `Instaloader` + `gallery-dl` + `yt-dlp` | Up to 50 carousel slides in 10-item Telegram batches; MP3 from Reels |
+| **X (Twitter)** | Videos, GIFs, Photos, `t.co` links | `fxTwitter` + `vxTwitter` + Syndication API + `yt-dlp` | Bitrate-aware variant picking, original-res photos, video-to-MP3 |
+| **TikTok** | Videos, Slideshows, Audio | Direct TikTok resolvers + `yt-dlp` | Clean watermark-free streams & dedicated audio extraction |
+| **Reddit** | Videos (`v.redd.it`), Galleries, Audio | Native Reddit JSON API + FFmpeg DASH sync | Automatic `v.redd.it` video/audio muxing & smart link resolution |
+| **Threads** | Posts, Videos, Photos, Profiles | `yt-dlp` (`curl_cffi` Chrome impersonation) + `gallery-dl` | Supports both `threads.net` and `threads.com` |
+| **GitHub** | Repositories, Releases, Gists, Files | GitHub REST API + Archive streamer | Repo archives, release assets, auto-split oversized ZIPs |
+| **TeraBox & DiskWala** | Shared files & video streams | Direct Gateway / Custom Resolver API | `ndus` cookie support for TeraBox; chunk-safe large file delivery |
+| **Pinterest** | Video Pins, Image Pins, Idea Pins | `pinterest-downloader` + `yt-dlp` + `gallery-dl` | Shortlink (`pin.it`) resolution & HD stream selection |
+| **Web Articles & Images** | News pages, direct `.jpg/.png/.webp` | OpenGraph / BeautifulSoup + Pillow sanitizer | Extracts clean article text/hero media and sanitizes direct images |
+| **1,000+ Others** | Facebook, Vimeo, Twitch, SoundCloud, etc. | `yt-dlp` + `gallery-dl` fallback | Universal extractor pipeline |
 
 ---
 
-## 🏗️ Architecture
+## 🏗️ System Architecture
 
 ```mermaid
 flowchart TD
-    A["📩 Incoming URL / Message"] --> B["🔍 Strict Host Matcher & Validator"]
-    B --> C{"Routing Engine"}
-    
-    C -->|"YouTube, TikTok, Reddit, FB"| D["⚡ yt-dlp Core Engine"]
-    C -->|"Instagram Reels / Carousels"| E["📸 Instaloader & gallery-dl"]
-    C -->|"X / Twitter"| F["🐦 fxTwitter / vxTwitter API"]
-    C -->|"TeraBox"| G["📦 TeraBox Stream Gateway"]
-    C -->|"DiskWala"| H["💾 DiskWala High-Speed Resolver"]
-    C -->|"1,000+ Sites"| D
-    
-    D & E & F & G & H --> I{"File Size > Limit?"}
-    
-    I -->|"Yes"| J["✂️ Lossless FFmpeg Stream-Copy Auto-Split"]
-    I -->|"No"| K["📁 Direct Media Packaging"]
-    
-    J & K --> L["📤 Telegram Upload Engine"]
-    L --> M["✨ Delivered with Action & Channel Discovery Buttons"]
+    IN["📩 Incoming Telegram Update"] --> GUARD{"Auth, Force-Sub & Semaphore (5 slots)"}
+    GUARD --> ROUTE{"URL Classifier & Normalizer"}
+
+    ROUTE -->|"Profile / @handle"| PFP["👤 HD Avatar Resolver"]
+    ROUTE -->|"GitHub / TeraBox / DiskWala"| CLOUD["☁️ Direct Cloud & Repo Gateways"]
+    ROUTE -->|"Instagram / X / TikTok / Reddit / Threads"| SOC["🌐 Specialized Multi-Tier Social Extractors"]
+    ROUTE -->|"YouTube / 1,000+ Sites"| YT["⚡ 5-Engine YouTube / yt-dlp Core"]
+    ROUTE -->|"News / Editorial"| ART["📰 OpenGraph Article Extractor"]
+
+    PFP & CLOUD & SOC & YT & ART --> PKG{"Size > Active Server Limit?"}
+    PKG -->|"Video"| VSPLIT["✂️ FFmpeg Keyframe Segmenter"]
+    PKG -->|"Audio"| ASPLIT["🎵 FFmpeg Audio Segmenter"]
+    PKG -->|"Document / Archive"| DSPLIT["📦 Binary Chunk Splitter (.part001+)"]
+    PKG -->|"Album (<=50 items)"| BATCH["🖼️ 10-Item MediaGroup Batcher + Doc Fallback"]
+    PKG -->|"Within Limit"| SEND["📤 Telegram Delivery Engine"]
+
+    VSPLIT & ASPLIT & DSPLIT & BATCH --> SEND
+    SEND --> UI["✨ Delivered + Interactive Action Buttons"]
 ```
 
 ---
@@ -107,67 +119,72 @@ flowchart TD
 ## ⚡ Quick Start
 
 ### Prerequisites
-* **Python 3.10+**
-* **FFmpeg** installed on your system PATH (`sudo apt install ffmpeg` on Ubuntu/Debian)
+
+* **Python 3.11+** (tested on Python 3.11 & 3.12; `deno` & `nodejs-wheel-binaries` install via `requirements.txt`)
+* **FFmpeg** on system `PATH` (`sudo apt install ffmpeg` on Debian/Ubuntu) — `imageio-ffmpeg` is also bundled as fallback
 * A Telegram Bot Token from [@BotFather](https://t.me/BotFather)
 
 ### 1. Clone & Install
 
 ```bash
-# Clone the repository
 git clone https://github.com/rahilanw4r/universal-media-downloader-bot.git
 cd universal-media-downloader-bot
 
-# Set up a virtual environment (recommended)
 python3 -m venv venv
 source venv/bin/activate
 
-# Install dependencies
+pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
 ### 2. Configure Environment
 
 ```bash
-# Copy example configuration
 cp .env.example .env
-
-# Edit .env with your credentials
 nano .env
 ```
 
-Set your bot token in `.env`:
+Minimal `.env`:
+
 ```env
 TELEGRAM_BOT_TOKEN=123456789:ABCDefGhIJKlmNoPQRsTUVwxyZ
 ```
 
-### 3. Run the Bot
+### 3. Run Locally
 
 ```bash
-python bot.py
+python3 bot.py
 ```
 
 ---
 
 ## ⚙️ Configuration Reference
 
-All settings are managed via environment variables in `.env`:
+All settings are configured via environment variables or `.env`:
 
 | Variable | Default | Description |
 |---|---|---|
-| `TELEGRAM_BOT_TOKEN` | *Required* | Telegram Bot API token obtained from [@BotFather](https://t.me/BotFather) |
-| `LOCAL_BOT_API_URL` | *Empty* | Self-hosted Bot API endpoint (e.g. `http://localhost:8081`) to unlock 2,000 MB uploads |
-| `LOCAL_BOT_API_LOCAL_MODE` | `false` | Enable zero-copy uploads when bot and Bot API server share filesystem access |
-| `MAX_FILE_SIZE_MB` | `2000` / `50` | Maximum file size limit before splitting or rejecting (MB) |
-| `AUTO_SPLIT_OVERSIZED_VIDEOS` | `true` | Automatically split files exceeding `MAX_FILE_SIZE_MB` with FFmpeg stream-copy |
-| `ALLOWED_TELEGRAM_USER_IDS` | *Empty* | Comma-separated list of Telegram user IDs for private bots (empty = public access) |
-| `ADMIN_ID` | *Empty* | Telegram user ID of bot administrator |
-| `TERABOX_COOKIE` | *Empty* | TeraBox `ndus` session cookie for authenticated high-speed downloads |
-| `DISKWALA_API_KEY` | *Empty* | Optional API key for third-party DiskWala extraction portals |
-| `DISKWALA_API_URL` | *Empty* | Optional custom DiskWala resolver endpoint |
-| `COOKIES_CONTENT` | *Empty* | Netscape format or Base64 cookies string for YouTube/Instagram authentication |
-| `AUTO_START_LOCAL_BOT_API` | `true` | Auto-start local `telegram-bot-api` daemon when credentials & binary exist |
-| `MAX_CONCURRENT_DOWNLOADS` | `3` | Maximum parallel download jobs per bot instance |
+| `TELEGRAM_BOT_TOKEN` | *Required* | Bot token from [@BotFather](https://t.me/BotFather) |
+| `TELEGRAM_API_ID` | *Empty* | App API ID from [my.telegram.org](https://my.telegram.org) (for Local Bot API / 2 GB uploads) |
+| `TELEGRAM_API_HASH` | *Empty* | App API Hash from [my.telegram.org](https://my.telegram.org) |
+| `LOCAL_BOT_API_URL` | *Empty* | Self-hosted `telegram-bot-api` URL (e.g. `http://localhost:8081`) to unlock 2,000 MB uploads |
+| `LOCAL_BOT_API_LOCAL_MODE` | `true` (`config.py`) / `false` (`.env.example`) | Zero-copy file path delivery when bot and Bot API server share volumes |
+| `AUTO_START_LOCAL_BOT_API` | `true` | Auto-launch local `telegram-bot-api` daemon when binary and API credentials exist |
+| `MAX_FILE_SIZE_MB` | `2000` / `50` | Active upload ceiling in MB (dynamically verified against Local Bot API status) |
+| `AUTO_SPLIT_OVERSIZED_VIDEOS` | `true` | Auto-split oversized videos, audio tracks, and documents into sequential parts |
+| `ENABLE_VIDEO_COMPRESSION` | `false` | Optional lossy re-encode instead of lossless splitting |
+| `MAX_CONCURRENT_DOWNLOADS` | `5` | Parallel download semaphore limit per bot process |
+| `FORCE_SUB_CHANNEL` | `@Bootscreen` | Required channel username before use (leave empty or `none` to disable) |
+| `ALLOWED_TELEGRAM_USER_IDS` | *Empty* | Comma-separated allowlist of Telegram user IDs (empty = public bot) |
+| `ADMIN_ID` | *Empty* | Comma-separated admin user IDs for `/stats`, `/cookies`, `/clean`, `/broadcast` |
+| `COOKIES_CONTENT` | *Empty* | Netscape format or Base64 cookies string (or upload in chat via `/cookies`) |
+| `INSTAGRAM_COOKIES` / `INSTAGRAM_SESSION_ID` | *Empty* | Dedicated Instagram cookie string or `sessionid` value |
+| `TERABOX_COOKIE` | *Empty* | TeraBox `ndus` cookie for authenticated high-speed resolution |
+| `DISKWALA_API_KEY` / `DISKWALA_API_URL` | *Empty* | Optional custom DiskWala resolver API credentials |
+| `COBALT_API_URL` / `COBALT_API_KEY` | *Empty* | Custom Cobalt API endpoint & key (`Api-Key` header) |
+| `PIPED_API_URL` | *Empty* | Custom Piped backend URL (takes priority over public Piped nodes) |
+| `INVIDIOUS_API_URL` | *Empty* | Custom Invidious URL (`local=true` proxying) |
+| `YOUTUBE_PROXY` / `PROXY_URL` | *Empty* | Optional HTTP/SOCKS5 proxy URL for YouTube `yt-dlp`, `pytubefix`, and token requests |
 
 ---
 
@@ -175,60 +192,63 @@ All settings are managed via environment variables in `.env`:
 
 ### User Commands
 
-| Command | Shortcut | Description |
+| Command | Aliases | Description |
 |---|---|---|
-| `/start` | — | Display bot welcome menu, status, and quick-action shortcuts |
-| `/pfp <url or user>` | `/profile`, `/avatar` | Download full-resolution profile picture / avatar from any platform |
-| `/mp3 <url>` | `/audio` | Extract audio as 192 kbps MP3 with embedded thumbnail album art |
-| `/stop` | `/cancel` | Cancel active downloads and clear current user sessions |
-| `/ping` | — | Check server response latency, API status, and system health |
-| `/stats` | `/analytics` | View personal download metrics and system uptime |
-| `/help` | — | Display comprehensive instruction manual and supported platforms |
-| `/about` | — | View bot engine specifications, version, and architecture |
-| `/admin` | `/contact` | Contact bot administrator directly |
+| `/start` | — | Interactive welcome hub, feature shortcuts, and bot status |
+| `/help` | — | Complete supported-platforms guide and usage examples |
+| `/mp3 <url>` | `/audio` | Extract 192 kbps MP3 with embedded thumbnail & ID3 tags |
+| `/pfp <url or user>` | `/profile`, `/avatar` | Fetch full-resolution profile picture from 8+ platforms |
+| `/stop` | `/cancel` | Abort active downloads and reset session state |
+| `/ping` | — | Measure bot response latency and live upload server status |
+| `/server` | `/api` | Inspect active Telegram API ceiling (`50 MB` vs `2000 MB`), disk, and engine status |
+| `/stats` | `/analytics` | Personal download summary (full global breakdown for admins) |
+| `/about` | — | Bot engine architecture and release version (`v2.10.0`) |
+| `/changelog` | — | Latest release notes directly in Telegram |
+| `/admin` | `/contact` | Direct developer contact (`@RahilAnw4r`) |
 
 ### Administrator Commands
 
-| Command | Shortcut | Description |
+| Command | Aliases | Description |
 |---|---|---|
-| `/stats` | `/analytics` | View full platform metrics: active users, total downloads, breakdown |
-| `/cookies` | `/cookie` | Check cookie status and upload updated `cookies.txt` directly in chat |
-| `/clean` | `/clearcache` | Safely purge all temporary files from the download directory |
-| `/broadcast <msg>` | — | Broadcast announcement message to all registered bot users |
-| `/changelog` | — | View latest detailed release notes |
+| `/stats` | `/analytics` | Global user count, total downloads, platform breakdown, and active slots |
+| `/cookies` | `/cookie` | Inspect active YouTube/Instagram/TeraBox cookies or upload fresh `cookies.txt` |
+| `/clean` | `/clearcache` | Purge cached temp directories in `downloads/` |
+| `/broadcast <msg>` | — | Send an announcement to all registered bot users |
 
 ---
 
 ## 🚀 Production Deployment
 
-### Option 1: Docker Compose (with 2 GB Local Bot API)
+### Option 1: Docker Compose (Recommended — 2 GB Upload Mode)
 
-This is the recommended production setup. It runs the bot alongside a local Telegram Bot API container to enable **2 GB uploads**.
+Runs both the bot (`Dockerfile`, `python:3.12-slim`) and a self-hosted `aiogram/telegram-bot-api` container sharing a local volume:
 
-1. Create and configure `.env` with your `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`, and `TELEGRAM_BOT_TOKEN`.
-2. Launch the stack:
-   ```bash
-   docker compose up -d
-   ```
-3. Inspect logs:
-   ```bash
-   docker compose logs -f
-   ```
+```bash
+cp .env.example .env
+# Fill TELEGRAM_BOT_TOKEN, TELEGRAM_API_ID, TELEGRAM_API_HASH
+docker compose up -d
+docker compose logs -f
+```
 
-### Option 2: Linux System Service (`systemd`)
+### Option 2: Render / Cloud Web Service
 
-Create `/etc/systemd/system/universal-bot.service`:
+Use the included [`render.yaml`](render.yaml) blueprint or connect the repository directly as a Web Service (`Dockerfile` builds Python `3.12-slim` + `FFmpeg` + `yt-dlp[default]` + `deno` + `pytubefix`):
+
+* `bot.py` binds an HTTP health endpoint to `$PORT` automatically so Render/Koyeb health checks stay green.
+* Set `TELEGRAM_BOT_TOKEN` in your service environment dashboard (and optionally `YOUTUBE_PROXY` or `COOKIES_CONTENT`).
+
+### Option 3: Linux `systemd` Service
 
 ```ini
 [Unit]
 Description=Universal Media Downloader Telegram Bot
-After=network.target
+After=network-online.target
 
 [Service]
 Type=simple
 User=ubuntu
 WorkingDirectory=/home/ubuntu/universal-media-downloader-bot
-ExecStart=/usr/bin/python3 bot.py
+ExecStart=/home/ubuntu/universal-media-downloader-bot/venv/bin/python bot.py
 Restart=always
 RestartSec=5
 EnvironmentFile=/home/ubuntu/universal-media-downloader-bot/.env
@@ -237,60 +257,51 @@ EnvironmentFile=/home/ubuntu/universal-media-downloader-bot/.env
 WantedBy=multi-user.target
 ```
 
-Enable and start:
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable --now universal-bot
-sudo systemctl status universal-bot
-```
-
-### Option 3: Cloud Platforms (Render / Koyeb)
-
-* **Render:** Connect the repository as a Web Service. The bot includes an automatic lightweight HTTP server binding to `$PORT` to satisfy health checks. Add `TELEGRAM_BOT_TOKEN` in the environment variables dashboard.
-* **Koyeb:** Connect the repository, configure `TELEGRAM_BOT_TOKEN`, and deploy with default Python buildpack.
-
 ---
 
 ## 🧪 Testing
 
-The test suite covers URL extraction, platform detection, edge cases, video auto-splitting, and keyboard builders:
+CI runs [`test_downloader.py`](test_downloader.py) across Python `3.11` and `3.12` (see [`.github/workflows/ci.yml`](.github/workflows/ci.yml)):
 
 ```bash
-python3 -m unittest discover
+python3 -m unittest test_downloader.py -v
 ```
 
 ```text
-Ran 36 tests in 8.951s
-OK (skipped=2)
+Ran 50 tests in 15.068s
+
+OK
 ```
 
 ---
 
 ## 📂 Project Structure
 
-```
+```text
 universal-media-downloader-bot/
-├── bot.py                  # Main Telegram bot runtime, handlers & delivery logic
-├── downloader.py           # Core media download engine & platform extractors
-├── config.py               # Centralized configuration & environment loader
-├── local_api_manager.py    # Local Telegram Bot API (2 GB) daemon manager
-├── analytics.py            # Download metrics, telemetry & user persistence
-├── test_downloader.py      # Automated unit test suite
-├── requirements.txt        # Python dependency manifest
-├── Dockerfile              # Container image specification
-├── docker-compose.yml      # Multi-container stack (Bot + 2 GB Bot API)
-├── render.yaml             # Render cloud deployment blueprint
-├── scripts/                # Helper scripts (Local Bot API launcher)
-├── .env.example            # Environment variables template
-├── CHANGELOG.md            # Release version history
-└── README.md               # Documentation & quick start guide
+├── .github/workflows/ci.yml  # GitHub Actions CI matrix (Python 3.11 & 3.12)
+├── scripts/
+│   └── start_local_bot_api.sh # Standalone Local Bot API server launcher
+├── analytics.py              # SQLite WAL telemetry & user persistence (data/bot.db)
+├── bot.py                    # Async Telegram handlers, progress UI, & batch delivery
+├── config.py                 # Environment, proxy, cookie, & Bot API limit configuration
+├── downloader.py             # Multi-engine extractors, BotGuard POT, & FFmpeg splitters
+├── local_api_manager.py      # Managed local telegram-bot-api daemon controller
+├── test_downloader.py        # 50-test automated verification suite
+├── requirements.txt          # Python & JS runtime dependency manifest
+├── Dockerfile                # Production Python 3.12 + FFmpeg container image
+├── docker-compose.yml        # Full Bot + Local Bot API (2 GB) Compose stack
+├── render.yaml               # Render Web Service deployment blueprint
+├── .env.example              # Documented environment variable template
+├── CHANGELOG.md              # Release changelog
+└── README.md                 # Project documentation
 ```
 
 ---
 
 ## 📄 License
 
-Distributed under the **MIT License**. See [`LICENSE`](LICENSE) for more information.
+Distributed under the **MIT License**. See [`LICENSE`](LICENSE) for full terms.
 
 ---
 
@@ -298,6 +309,6 @@ Distributed under the **MIT License**. See [`LICENSE`](LICENSE) for more informa
 
 **Built with ❤️ by [Rahil Anwar](https://github.com/rahilanw4r)**
 
-Join our discussion & updates community: **[@BootScreenCommunity](https://t.me/BootScreenCommunity)**
+Community & Updates: **[@BootScreenCommunity](https://t.me/BootScreenCommunity)** • Support: **[@RahilAnw4r](https://t.me/RahilAnw4r)**
 
 </div>
