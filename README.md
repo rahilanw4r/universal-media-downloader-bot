@@ -185,10 +185,9 @@ All settings are configured via environment variables or `.env`:
 | `PIPED_API_URL` | *Empty* | Custom Piped backend URL (takes priority over public Piped nodes) |
 | `INVIDIOUS_API_URL` | *Empty* | Custom Invidious URL (`local=true` proxying) |
 | `YOUTUBE_PROXY` / `PROXY_URL` | *Empty* | Optional HTTP/SOCKS5 proxy URL for YouTube `yt-dlp`, `pytubefix`, and token requests |
-| `PROMO_CHANNELS_ENABLED` | `true` | Attach curated **Mod APK** & **4K Wallpaper** channel buttons/footers to menus & media |
-| `MOD_APK_CHANNEL` | `ModRepository` | Mod APKs channel handle promoted via inline buttons |
-| `WALLPAPER_CHANNEL` | `WallpapersRepository` | 4K Wallpapers channel handle promoted via inline buttons |
-| `COMMUNITY_CHANNEL` | `BootScreenCommunity` | Community discussion channel handle showcased in `/channels` |
+| `PROMO_CHANNELS_ENABLED` | `true` | Attach **Mod APK** & **4K Wallpaper** buttons under downloaded media outputs |
+| `MOD_APK_CHANNEL` | `ModRepository` | Mod APKs channel handle for media response button |
+| `WALLPAPER_CHANNEL` | `WallpapersRepository` | 4K Wallpapers channel handle for media response button |
 
 ---
 
@@ -202,7 +201,6 @@ All settings are configured via environment variables or `.env`:
 | `/help` | — | Complete supported-platforms guide and usage examples |
 | `/mp3 <url>` | `/audio` | Extract 192 kbps MP3 with embedded thumbnail & ID3 tags |
 | `/pfp <url or user>` | `/profile`, `/avatar` | Fetch full-resolution profile picture from 8+ platforms |
-| `/channels` | `/explore` | Browse Official Mod APK, 4K Wallpaper, Updates & Community channels |
 | `/stop` | `/cancel` | Abort active downloads and reset session state |
 | `/ping` | — | Measure bot response latency and live upload server status |
 | `/server` | `/api` | Inspect active Telegram API ceiling (`50 MB` vs `2000 MB`), disk, and engine status |
