@@ -2015,15 +2015,24 @@ async def profile_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await message.reply_text(
             "👤 <b>Profile Picture Downloader (HD)</b>\n"
             "━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-            "Download full-resolution profile pictures & avatars from 8+ platforms:\n\n"
+            "🌐 <b>Supported Sites &amp; Shortcuts:</b>\n"
+            "• <b>Instagram</b> (<code>ig</code>, <code>insta</code>)\n"
+            "• <b>YouTube</b> (<code>yt</code>)\n"
+            "• <b>TikTok</b> (<code>tik</code>)\n"
+            "• <b>X / Twitter</b> (<code>x</code>, <code>twitter</code>)\n"
+            "• <b>Threads</b> (<code>threads</code>)\n"
+            "• <b>Reddit</b> (<code>reddit</code>)\n"
+            "• <b>Pinterest</b> (<code>pin</code>)\n"
+            "• <b>GitHub</b> (<code>gh</code>)\n"
+            "• <b>Telegram</b> (<code>tg</code>)\n\n"
             "💡 <b>Usage Examples:</b>\n"
             "• <code>/pfp https://instagram.com/cristiano</code>\n"
-            "• <code>/pfp instagram cristiano</code>\n"
-            "• <code>/pfp github torvalds</code>\n"
-            "• <code>/pfp x elonmusk</code>\n"
-            "• <code>/pfp @cristiano</code>\n"
-            "• <code>/pfp t.me/durov</code>\n\n"
-            "<i>You can also paste any profile link directly or reply with /pfp!</i>",
+            "• <code>/pfp ig cristiano</code> • <code>/pfp yt mkbhd</code>\n"
+            "• <code>/pfp x elonmusk</code> • <code>/pfp gh torvalds</code>\n"
+            "• <code>/pfp tiktok khaby.lame</code> • <code>/pfp threads zuck</code>\n"
+            "• <code>/pfp reddit spez</code> • <code>/pfp pin pinterest</code>\n"
+            "• <code>/pfp t.me/durov</code> • <code>/pfp @cristiano</code>\n\n"
+            "<i>Or paste any profile link directly or reply to a message with /pfp!</i>",
             parse_mode=ParseMode.HTML,
             disable_web_page_preview=True,
         )
@@ -2033,9 +2042,11 @@ async def profile_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if not parsed:
         await message.reply_text(
             "⚠️ <b>Could not recognize profile or username.</b>\n\n"
-            "Please provide a profile link or platform name with username:\n"
-            "• Example: <code>/pfp instagram cristiano</code>\n"
-            "• Example: <code>/pfp https://github.com/torvalds</code>",
+            "🌐 <b>Supported Sites:</b> Instagram, YouTube, TikTok, X (Twitter), Threads, Reddit, Pinterest, GitHub, Telegram\n\n"
+            "💡 <b>Examples:</b>\n"
+            "• <code>/pfp instagram cristiano</code>\n"
+            "• <code>/pfp yt mkbhd</code> • <code>/pfp x elonmusk</code>\n"
+            "• <code>/pfp https://github.com/torvalds</code>",
             parse_mode=ParseMode.HTML,
         )
         return
