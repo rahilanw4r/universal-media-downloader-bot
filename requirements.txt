@@ -1,6 +1,6 @@
 python-telegram-bot[job-queue]>=21.0
 python-dotenv>=1.0.1
-yt-dlp[default]>=2026.10.26
+yt-dlp[default]>=2026.12.6
 deno>=2.9.8; sys_platform != "android" and (platform_machine == "x86_64" or platform_machine == "AMD64" or platform_machine == "aarch64" or platform_machine == "arm64")
 imageio-ffmpeg>=0.5.1
 Pillow>=10.2.0
