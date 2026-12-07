@@ -204,16 +204,15 @@ All settings are configured via environment variables or `.env`:
 | `/stop` | `/cancel` | Abort active downloads and reset session state |
 | `/ping` | — | Measure bot response latency and live upload server status |
 | `/server` | `/api` | Inspect active Telegram API ceiling (`50 MB` vs `2000 MB`), disk, and engine status |
-| `/stats` | `/analytics` | Personal download summary (full global breakdown for admins) |
 | `/about` | — | Bot engine architecture and release version (`v2.10.0`) |
-| `/changelog` | — | Latest release notes directly in Telegram |
 | `/admin` | `/contact` | Direct developer contact (`@RahilAnw4r`) |
 
 ### Administrator Commands
 
 | Command | Aliases | Description |
 |---|---|---|
-| `/stats` | `/analytics` | Global user count, total downloads, platform breakdown, and active slots |
+| `/stats` | `/analytics` | Private global metrics: user count, downloads, platform breakdown (Admin only) |
+| `/changelog` | — | Latest release notes directly in Telegram (Admin only) |
 | `/cookies` | `/cookie` | Inspect active YouTube/Instagram/TeraBox cookies or upload fresh `cookies.txt` |
 | `/clean` | `/clearcache` | Purge cached temp directories in `downloads/` |
 | `/broadcast <msg>` | — | Send an announcement to all registered bot users |
@@ -312,6 +311,6 @@ Distributed under the **MIT License**. See [`LICENSE`](LICENSE) for full terms.
 
 **Built with ❤️ by [Rahil Anwar](https://github.com/rahilanw4r)**
 
-Community & Updates: **[@BootScreenCommunity](https://t.me/BootScreenCommunity)** • Support: **[@RahilAnw4r](https://t.me/RahilAnw4r)**
+Developer Contact: **[@RahilAnw4r](https://t.me/RahilAnw4r)**
 
 </div>
