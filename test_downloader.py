@@ -13,6 +13,8 @@ from downloader import (
     is_instagram_url,
     extract_instagram_shortcode,
     is_tiktok_url,
+    is_youtube_url,
+    normalize_youtube_url,
     is_terabox_url,
     extract_terabox_surl,
     is_diskwala_url,
@@ -201,28 +203,36 @@ class TestDownloader(unittest.TestCase):
             config.ALLOWED_TELEGRAM_USER_IDS = orig_whitelist
 
     def test_analytics(self):
-        test_uid = 777888999
-        analytics.track_user(test_uid, "tester_bot", "Tester")
-        self.assertIn(test_uid, analytics.get_all_user_ids())
+        with tempfile.TemporaryDirectory() as td:
+            orig_db = analytics.DB_PATH
+            try:
+                analytics.DB_PATH = Path(td) / "test_bot.db"
+                analytics._init_db()
 
-        analytics.track_download(test_uid, "YouTube", "video")
-        analytics.track_download(test_uid, "Instagram", "photo")
+                test_uid = 777888999
+                analytics.track_user(test_uid, "tester_bot", "Tester")
+                self.assertIn(test_uid, analytics.get_all_user_ids())
 
-        summary = analytics.get_analytics_summary()
-        self.assertGreaterEqual(summary["total_users"], 1)
-        self.assertGreaterEqual(summary["total_downloads"], 2)
+                analytics.track_download(test_uid, "YouTube", "video")
+                analytics.track_download(test_uid, "Instagram", "photo")
 
-        # Check dashboard generators return non-empty strings
-        admin_dash = analytics.format_admin_dashboard()
-        self.assertIn("Bot Analytics", admin_dash)
-        self.assertIn("YouTube", admin_dash)
+                summary = analytics.get_analytics_summary()
+                self.assertEqual(summary["total_users"], 1)
+                self.assertEqual(summary["total_downloads"], 2)
 
-        pub_dash = analytics.format_public_dashboard()
-        self.assertIn("Universal Media Downloader", pub_dash)
+                # Check dashboard generators return non-empty strings
+                admin_dash = analytics.format_admin_dashboard()
+                self.assertIn("Bot Analytics", admin_dash)
+                self.assertIn("YouTube", admin_dash)
 
-        uptime_str = analytics.format_uptime()
-        self.assertTrue(bool(uptime_str))
-        self.assertTrue(any(unit in uptime_str for unit in ("s", "m", "h", "d")))
+                pub_dash = analytics.format_public_dashboard()
+                self.assertIn("Universal Media Downloader", pub_dash)
+
+                uptime_str = analytics.format_uptime()
+                self.assertTrue(bool(uptime_str))
+                self.assertTrue(any(unit in uptime_str for unit in ("s", "m", "h", "d")))
+            finally:
+                analytics.DB_PATH = orig_db
 
     def test_cookies_management(self):
         # Test cleaning raw cookie content
@@ -344,14 +354,17 @@ class TestDownloader(unittest.TestCase):
 
             with patch("downloader.instaloader", None):
                 with patch("downloader.requests.get", side_effect=mock_requests_get):
-                    with patch.object(d, "_download_gallery_dl", return_value=None):
-                        res = d._download_instagram("https://www.instagram.com/p/TEST12345/", temp_path)
-                        self.assertIsNotNone(res)
-                        self.assertEqual(res["type"], "photo")
-                        self.assertEqual(res["title"], "Beautiful Sunset in Hawaii")
-                        self.assertEqual(res["uploader"], "traveler_jane")
-                        self.assertEqual(len(res["file_paths"]), 1)
-                        self.assertTrue(res["file_path"].exists())
+                    with patch.object(d, "_download_instagram_saveinsta", return_value=None):
+                        with patch.object(d, "_download_instagram_cobalt", return_value=None):
+                            with patch.object(d, "_download_gallery_dl", return_value=None):
+                                with patch("downloader.yt_dlp.YoutubeDL", side_effect=Exception("mocked skip")):
+                                    res = d._download_instagram("https://www.instagram.com/p/TEST12345/", temp_path)
+                                    self.assertIsNotNone(res)
+                                    self.assertEqual(res["type"], "photo")
+                                    self.assertEqual(res["title"], "Beautiful Sunset in Hawaii")
+                                    self.assertEqual(res["uploader"], "traveler_jane")
+                                    self.assertEqual(len(res["file_paths"]), 1)
+                                    self.assertTrue(res["file_path"].exists())
 
     def test_api_server_info(self):
         info = config.get_api_server_info()
@@ -375,17 +388,9 @@ class TestDownloader(unittest.TestCase):
             parts = d._split_video_into_parts(p, Path(td), target_part_size_mb=50.0)
             self.assertEqual(parts, [p])
 
-    def test_promo_channels_config(self):
-        self.assertFalse(config.PROMO_CHANNELS_ENABLED)
-        self.assertEqual(config.MOD_APK_CHANNEL, "")
-        self.assertEqual(config.WALLPAPER_CHANNEL, "")
-
-    def test_promo_helpers(self):
+    def test_keyboard_and_duration_helpers(self):
         try:
             import bot
-            footer = bot.get_promo_caption_footer()
-            self.assertEqual(footer, "")
-
             # Verify duration formatter
             self.assertEqual(bot.format_duration(65), "01:05")
             self.assertEqual(bot.format_duration(3665), "1:01:05")
@@ -393,16 +398,17 @@ class TestDownloader(unittest.TestCase):
 
             kb = bot.get_media_post_keyboard(vid_session_id="test1234")
             self.assertIsNotNone(kb)
-            # Row 1 is MP3 action button only (zero promo clutter)
             self.assertEqual(len(kb.inline_keyboard), 1)
             self.assertEqual(kb.inline_keyboard[0][0].callback_data, "dl:aud:test1234")
+
+            kb_both = bot.get_media_post_keyboard(vid_session_id="v1", doc_session_id="d1")
+            self.assertIsNotNone(kb_both)
+            self.assertEqual(len(kb_both.inline_keyboard[0]), 2)
+            self.assertEqual(kb_both.inline_keyboard[0][1].callback_data, "dl:doc:d1")
 
             # Test without session id (clean None, no clutter)
             kb_no_vid = bot.get_media_post_keyboard()
             self.assertIsNone(kb_no_vid)
-
-            # Verify clean promo keyboard without promotional text in captions
-            self.assertEqual(bot.get_promo_caption_footer(), "")
         except ModuleNotFoundError as e:
             if "telegram" in str(e):
                 self.skipTest("python-telegram-bot not installed in test environment")
@@ -464,9 +470,15 @@ class TestDownloader(unittest.TestCase):
 
         # 5. MediaDownloader._download_profile_avatar extraction and file saving
         md = MediaDownloader()
+        import io
         import tempfile
+        from PIL import Image
+        img_buf = io.BytesIO()
+        Image.new("RGB", (64, 64), color="navy").save(img_buf, format="JPEG")
+        valid_jpeg_bytes = img_buf.getvalue()
+
         with tempfile.TemporaryDirectory() as td:
-            with mock.patch("requests.get") as mock_get:
+            with patch("downloader.cffi_requests", None), patch("requests.get") as mock_get:
                 mock_resp = mock.MagicMock()
                 mock_resp.status_code = 200
                 mock_resp.json.return_value = {
@@ -477,7 +489,7 @@ class TestDownloader(unittest.TestCase):
                 fake_img = mock.MagicMock()
                 fake_img.status_code = 200
                 fake_img.headers = {"content-type": "image/jpeg"}
-                fake_img.content = b"\xff\xd8\xff\xe0\x00\x10JFIF" + b"\x00" * 200
+                fake_img.content = valid_jpeg_bytes
                 mock_get.side_effect = [mock_resp, fake_img]
 
                 res = md._download_profile_avatar("GitHub", "torvalds", "https://github.com/torvalds", Path(td))
@@ -718,10 +730,11 @@ class TestDownloader(unittest.TestCase):
 
             with patch("downloader.requests.get", return_value=mock_rs_resp):
                 with patch("downloader.requests.head", side_effect=Exception("Connection refused")):
-                    with patch.object(d, "_download_reddit", return_value=None):
-                        with self.assertRaises(DownloaderError) as cm:
-                            d._download_reddit_audio("https://www.reddit.com/r/videos/comments/6rrwyj/silent/", temp_path)
-                        self.assertIn("silent video", str(cm.exception).lower())
+                    with patch("downloader.yt_dlp.YoutubeDL", side_effect=Exception("mocked skip")):
+                        with patch.object(d, "_download_reddit", return_value=None):
+                            with self.assertRaises(DownloaderError) as cm:
+                                d._download_reddit_audio("https://www.reddit.com/r/videos/comments/6rrwyj/silent/", temp_path)
+                            self.assertIn("silent video", str(cm.exception).lower())
 
     def test_extract_webpage_article_mock(self):
         """Verify news article OpenGraph metadata extraction."""
@@ -1085,6 +1098,52 @@ class TestDownloader(unittest.TestCase):
             self.assertEqual(config.get_max_upload_mb(), 50.0)
         with patch.object(config, "is_local_api_active", return_value=True), patch.object(config, "MAX_FILE_SIZE_MB", 2000.0):
             self.assertEqual(config.get_max_upload_mb(), 2000.0)
+
+    def test_youtube_url_helpers_and_client_ladder(self):
+        """Verify YouTube URL normalization, JS runtime opts, and modern client retry ladder."""
+        self.assertTrue(is_youtube_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ&si=abc123"))
+        self.assertTrue(is_youtube_url("https://youtu.be/dQw4w9WgXcQ?si=xyz"))
+        self.assertTrue(is_youtube_url("https://music.youtube.com/watch?v=dQw4w9WgXcQ"))
+        self.assertFalse(is_youtube_url("https://instagram.com/reel/abc/"))
+
+        cleaned = normalize_youtube_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ&si=track123&feature=share&t=42")
+        self.assertIn("v=dQw4w9WgXcQ", cleaned)
+        self.assertIn("t=42", cleaned)
+        self.assertNotIn("si=", cleaned)
+        self.assertNotIn("feature=", cleaned)
+
+        d = MediaDownloader()
+        opts = d._get_ydl_base_opts(use_cookies=False, target_url="https://youtu.be/dQw4w9WgXcQ")
+        self.assertTrue(opts["noplaylist"])
+        self.assertIn("js_runtimes", opts)
+        self.assertIn("ejs:github", opts["remote_components"])
+        # Default YouTube attempt must NOT force deprecated android/ios/tv_embedded
+        self.assertNotIn("youtube", opts.get("extractor_args", {}))
+
+        attempts = d._get_ytdlp_attempts("https://youtu.be/dQw4w9WgXcQ")
+        self.assertGreaterEqual(len(attempts), 4)
+        all_clients = [c for a in attempts for c in (a.get("clients") or [])]
+        self.assertNotIn("tv_embedded", all_clients)
+        self.assertIn("visionos", all_clients)
+        self.assertIn("tv_samsung", all_clients)
+
+    def test_cleanup_stale_dirs(self):
+        """Verify stale temporary download directories are purged safely."""
+        import os
+        import time as _time
+        with tempfile.TemporaryDirectory() as td:
+            d = MediaDownloader(download_dir=Path(td))
+            stale = Path(td) / "tmp_old"
+            fresh = Path(td) / "tmp_new"
+            stale.mkdir()
+            fresh.mkdir()
+            old_ts = _time.time() - 10000
+            os.utime(stale, (old_ts, old_ts))
+
+            removed = d.cleanup_stale_dirs(max_age_seconds=3600)
+            self.assertEqual(removed, 1)
+            self.assertFalse(stale.exists())
+            self.assertTrue(fresh.exists())
 
 
 if __name__ == "__main__":

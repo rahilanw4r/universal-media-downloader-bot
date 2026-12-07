@@ -4,7 +4,6 @@ Enables native 2,000 MB (2 GB) file uploads and downloads by managing the
 local telegram-bot-api daemon.
 """
 
-import atexit
 import logging
 import os
 import shutil

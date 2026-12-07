@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import time
 import os
 import re
@@ -13,7 +14,8 @@ import subprocess
 import http.cookiejar
 import math
 import uuid
-from urllib.parse import quote, unquote, urlparse, parse_qs
+import urllib.parse
+from urllib.parse import quote, unquote, urlparse, parse_qs, urlencode, urlunparse
 from pathlib import Path
 from typing import Optional, Dict, Any, List, Callable, Tuple
 from concurrent.futures import ThreadPoolExecutor
@@ -138,6 +140,12 @@ TIKTOK_DOMAINS = (
     "douyin.com",
 )
 
+YOUTUBE_DOMAINS = (
+    "youtube.com",
+    "youtu.be",
+    "youtube-nocookie.com",
+)
+
 REDDIT_DOMAINS = (
     "reddit.com",
     "redd.it",
@@ -226,7 +234,6 @@ def _get_url_host(url: str) -> str:
     if not url:
         return ""
     try:
-        from urllib.parse import urlparse
         if not url.startswith(("http://", "https://")):
             url = "https://" + url
         host = urlparse(url).netloc.lower()
@@ -638,6 +645,34 @@ def is_tiktok_url(url: str) -> bool:
     return any(host == d or host.endswith("." + d) for d in TIKTOK_DOMAINS)
 
 
+def is_youtube_url(url: str) -> bool:
+    """Check if URL belongs to YouTube or YouTube Music."""
+    host = _get_url_host(url)
+    return any(host == d or host.endswith("." + d) for d in YOUTUBE_DOMAINS)
+
+
+def normalize_youtube_url(url: str) -> str:
+    """Strip noisy tracking parameters from YouTube URLs while preserving video/time identifiers."""
+    if not url or not is_youtube_url(url):
+        return url
+    try:
+        if not url.startswith(("http://", "https://")):
+            url = "https://" + url
+        parsed = urlparse(url)
+        host = parsed.netloc.lower()
+        qs = parse_qs(parsed.query, keep_blank_values=False)
+
+        # Preserve only meaningful playback parameters
+        keep_keys = ("v", "t", "start", "end", "list", "index")
+        cleaned_qs = {k: qs[k] for k in keep_keys if k in qs}
+
+        # Convert youtu.be/<id> to canonical watch URL only if clean, or keep short URL clean
+        new_query = urlencode(cleaned_qs, doseq=True)
+        return urlunparse((parsed.scheme, host, parsed.path, "", new_query, ""))
+    except Exception:
+        return url
+
+
 GITHUB_DOMAINS = (
     "github.com",
     "raw.githubusercontent.com",
@@ -753,7 +788,6 @@ def extract_diskwala_id(url: str) -> str:
     if not url:
         return ""
     try:
-        from urllib.parse import urlparse, parse_qs
         parsed = urlparse(url)
         qs = parse_qs(parsed.query)
         if "id" in qs and qs["id"]:
@@ -772,7 +806,6 @@ def extract_diskwala_id(url: str) -> str:
 
 def extract_terabox_surl(url: str) -> str:
     """Extract canonical short URL key from any TeraBox link format."""
-    from urllib.parse import urlparse, parse_qs
     parsed = urlparse(url)
     qs = parse_qs(parsed.query)
     if "surl" in qs and qs["surl"]:
@@ -910,51 +943,300 @@ class MediaDownloader:
         except Exception:
             return False
 
+    def cleanup_stale_dirs(self, max_age_seconds: int = 7200) -> int:
+        """Remove abandoned temporary download directories older than max_age_seconds."""
+        removed = 0
+        if not self.download_dir.exists():
+            return 0
+        now = time.time()
+        for item in self.download_dir.iterdir():
+            if not item.is_dir():
+                continue
+            try:
+                age = now - item.stat().st_mtime
+                if age > max_age_seconds:
+                    shutil.rmtree(item, ignore_errors=True)
+                    removed += 1
+            except Exception:
+                pass
+        return removed
+
+    @staticmethod
+    def _get_js_runtimes() -> Dict[str, Dict[str, Any]]:
+        """Detect available JS runtimes for yt-dlp EJS YouTube challenge solving."""
+        runtimes: Dict[str, Dict[str, Any]] = {}
+
+        # 1. Deno (primary runtime recommended by yt-dlp)
+        deno_path = shutil.which("deno")
+        if not deno_path:
+            for cand in (
+                Path(sys.executable).parent / "deno",
+                Path.home() / ".local" / "bin" / "deno",
+                Path.home() / ".deno" / "bin" / "deno",
+            ):
+                if cand.exists() and os.access(cand, os.X_OK):
+                    deno_path = str(cand)
+                    break
+        if not deno_path:
+            try:
+                import deno as deno_pkg
+                found = deno_pkg.find_deno_bin()
+                if found and Path(found).exists():
+                    deno_path = str(found)
+            except Exception:
+                pass
+        if deno_path:
+            runtimes["deno"] = {"path": deno_path}
+
+        # 2. Bun
+        bun_path = shutil.which("bun") or (
+            str(Path.home() / ".bun" / "bin" / "bun")
+            if (Path.home() / ".bun" / "bin" / "bun").exists()
+            else None
+        )
+        if bun_path:
+            runtimes["bun"] = {"path": bun_path}
+
+        # 3. QuickJS
+        qjs_path = shutil.which("qjs") or shutil.which("quickjs")
+        if qjs_path:
+            runtimes["quickjs"] = {"path": qjs_path}
+
+        # 4. Node.js (yt-dlp requires Node >= 22 for EJS)
+        node_path = shutil.which("node")
+        if node_path:
+            try:
+                res = subprocess.run(
+                    [node_path, "--version"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    timeout=2,
+                )
+                ver_str = res.stdout.strip().lstrip("v")
+                major = int(ver_str.split(".")[0]) if ver_str else 0
+                if major >= 22:
+                    runtimes["node"] = {"path": node_path}
+            except Exception:
+                pass
+
+        return runtimes or {"deno": {}}
+
+    @staticmethod
+    def _make_ytdlp_progress_hook(
+        progress_callback: Optional[Callable[[Dict[str, Any]], None]],
+    ) -> List[Callable[[Dict[str, Any]], None]]:
+        """Build a yt-dlp progress hook list wrapping progress_callback."""
+        if not progress_callback:
+            return []
+
+        def _hook(d: Dict[str, Any]) -> None:
+            if d.get("status") == "downloading":
+                total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+                downloaded = d.get("downloaded_bytes") or 0
+                speed = d.get("speed") or 0
+                eta = d.get("eta") or 0
+                percent = (downloaded / total * 100) if total > 0 else 0
+                progress_callback({
+                    "percent": percent,
+                    "downloaded": downloaded,
+                    "total": total,
+                    "speed": speed,
+                    "eta": eta,
+                })
+
+        return [_hook]
+
+    def _stream_download_file(
+        self,
+        url: str,
+        out_path: Path,
+        headers: Dict[str, str],
+        progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+        timeout: int = 60,
+        expected_size: int = 0,
+    ) -> Path:
+        """Stream an HTTP response to disk with 512 KB buffering and throttled progress updates."""
+        with requests.get(url, headers=headers, stream=True, timeout=timeout) as resp:
+            resp.raise_for_status()
+            total_bytes = int(resp.headers.get("content-length", 0)) or expected_size
+            downloaded = 0
+            last_t = time.time()
+            last_bytes = 0
+
+            with open(out_path, "wb") as f:
+                for chunk in resp.iter_content(chunk_size=STREAM_CHUNK_SIZE):
+                    if not chunk:
+                        continue
+                    f.write(chunk)
+                    downloaded += len(chunk)
+                    cur_t = time.time()
+                    if progress_callback and (cur_t - last_t >= 1.5 or (total_bytes and downloaded >= total_bytes)):
+                        elapsed = cur_t - last_t
+                        speed = (downloaded - last_bytes) / elapsed if elapsed > 0 else 0
+                        pct = (downloaded / total_bytes * 100) if total_bytes > 0 else 0
+                        rem = (total_bytes - downloaded) if total_bytes > 0 else 0
+                        eta = rem / speed if speed > 0 else 0
+                        last_t = cur_t
+                        last_bytes = downloaded
+                        progress_callback({
+                            "percent": pct,
+                            "downloaded": downloaded,
+                            "total": total_bytes,
+                            "speed": speed,
+                            "eta": eta,
+                        })
+        return out_path
+
+    def _enforce_size_or_split(
+        self,
+        target_file: Path,
+        temp_dir: Path,
+        duration: float = 0,
+        media_type: str = "video",
+        platform_label: str = "Media",
+    ) -> Tuple[Path, List[Path], bool, bool, float]:
+        """Ensure downloaded media fits active Telegram upload limit via optional compression or lossless split."""
+        active_limit = config.get_max_upload_mb() if hasattr(config, "get_max_upload_mb") else float(config.MAX_FILE_SIZE_MB)
+        filesize_mb = target_file.stat().st_size / (1024 * 1024)
+        out_files = [target_file]
+        is_compressed = False
+        is_split = False
+
+        if filesize_mb <= active_limit:
+            return target_file, out_files, is_compressed, is_split, filesize_mb
+
+        if media_type == "video":
+            if config.ENABLE_VIDEO_COMPRESSION:
+                logger.info(
+                    "%s video (%.1f MB) exceeds limit (%.0f MB); attempting compression...",
+                    platform_label,
+                    filesize_mb,
+                    active_limit,
+                )
+                compressed = self._compress_video_to_fit(target_file, temp_dir, duration=duration)
+                if compressed and compressed.exists():
+                    target_file = compressed
+                    out_files = [target_file]
+                    filesize_mb = target_file.stat().st_size / (1024 * 1024)
+                    is_compressed = True
+
+            if not is_compressed and config.AUTO_SPLIT_OVERSIZED_VIDEOS:
+                split_parts = self._split_video_into_parts(
+                    target_file,
+                    temp_dir,
+                    target_part_size_mb=(44.0 if active_limit <= 50.0 else None),
+                    duration=duration,
+                )
+                if len(split_parts) > 1:
+                    out_files = split_parts
+                    target_file = split_parts[0]
+                    is_split = True
+                    logger.info("Auto-split %s video into %d parts", platform_label, len(split_parts))
+                    return target_file, out_files, is_compressed, is_split, filesize_mb
+
+            if not is_compressed:
+                dur_mins = int(duration // 60) if duration else 0
+                dur_msg = f" (~{dur_mins} mins)" if dur_mins > 0 else ""
+                raise DownloaderError(
+                    f"{platform_label} video is {filesize_mb:.1f} MB, which exceeds the {active_limit:.0f} MB upload limit{dur_msg}."
+                )
+        else:
+            raise DownloaderError(
+                f"{platform_label} media is {filesize_mb:.1f} MB, which exceeds the {active_limit:.0f} MB upload limit."
+            )
+
+        return target_file, out_files, is_compressed, is_split, filesize_mb
+
+    def _package_media_files(
+        self,
+        media_files: List[Path],
+        temp_dir: Path,
+        title: str,
+        uploader: str,
+        duration: int = 0,
+        thumbnail: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Package one or more local media files into the standard downloader result dict."""
+        if len(media_files) == 1:
+            target = media_files[0]
+            mb = target.stat().st_size / (1024 * 1024)
+            is_vid = target.suffix.lower() in VIDEO_EXTS
+            thumb_file = self._extract_video_thumbnail(target, temp_dir) if is_vid else None
+            return {
+                "type": "video" if is_vid else "photo",
+                "file_path": target,
+                "file_paths": [target],
+                "dir_path": temp_dir,
+                "title": title,
+                "uploader": uploader,
+                "duration": duration,
+                "thumbnail": thumbnail,
+                "thumb_file": thumb_file,
+                "filesize_mb": mb,
+            }
+
+        mb = sum(f.stat().st_size for f in media_files) / (1024 * 1024)
+        return {
+            "type": "album",
+            "file_path": media_files[0],
+            "file_paths": media_files,
+            "dir_path": temp_dir,
+            "title": title,
+            "uploader": uploader,
+            "duration": 0,
+            "thumbnail": thumbnail,
+            "filesize_mb": mb,
+        }
+
     def _get_ydl_base_opts(
         self,
         use_cookies: bool = True,
         youtube_clients: Optional[List[str]] = None,
+        use_impersonate: bool = False,
+        for_audio: bool = False,
+        target_url: str = "",
     ) -> Dict[str, Any]:
-        """Base options for yt-dlp with anti-bot bypass configuration and fast streaming."""
-        opts = {
+        """Base options for yt-dlp with EJS JS-runtime detection and resilient platform settings."""
+        opts: Dict[str, Any] = {
             "quiet": True,
             "no_warnings": True,
+            "noplaylist": True,
             "restrictfilenames": True,
             "windowsfilenames": True,
             "trim_file_name": 50,
+            "socket_timeout": 30,
+            "retries": 5,
+            "fragment_retries": 5,
+            "concurrent_fragment_downloads": 4,
             "ffmpeg_location": FFMPEG_EXE,
-            "postprocessor_args": {
-                "ffmpeg": ["-movflags", "+faststart"],
-            },
+            "js_runtimes": self._get_js_runtimes(),
+            "remote_components": ["ejs:github"],
         }
+        if not for_audio:
+            opts["postprocessor_args"] = {
+                "ffmpeg": ["-movflags", "+faststart"],
+            }
 
         # Check for valid cookies file
         cookie_file = getattr(config, "COOKIES_FILE", None)
-        has_cookies = False
         if use_cookies and self._is_valid_cookie_file(cookie_file):
             opts["cookiefile"] = str(cookie_file)
-            has_cookies = True
 
-        try:
-            from yt_dlp.networking.impersonate import ImpersonateTarget
-            opts["impersonate"] = ImpersonateTarget.from_str("chrome")
-        except Exception:
-            pass
+        if use_impersonate:
+            try:
+                from yt_dlp.networking.impersonate import ImpersonateTarget
+                opts["impersonate"] = ImpersonateTarget.from_str("chrome")
+            except Exception:
+                pass
 
-        opts["extractor_args"] = {
-            "instagram": {
-                "app_id": ["ios", "web"],
-            },
-        }
+        extractor_args: Dict[str, Dict[str, Any]] = {}
+        if not target_url or is_instagram_url(target_url):
+            extractor_args["instagram"] = {"app_id": ["ios", "web"]}
         if youtube_clients:
-            opts["extractor_args"]["youtube"] = {
-                "player_client": youtube_clients,
-            }
-        elif not has_cookies:
-            # Mobile and web client fallback when running without authentication cookies
-            opts["extractor_args"]["youtube"] = {
-                "player_client": ["android", "ios", "mweb", "web"],
-            }
+            extractor_args["youtube"] = {"player_client": youtube_clients}
+        if extractor_args:
+            opts["extractor_args"] = extractor_args
 
         return opts
 
@@ -1277,47 +1559,22 @@ class MediaDownloader:
             if len(downloaded) == 1:
                 first = downloaded[0]
                 target_file = first["file"]
-                mb = target_file.stat().st_size / (1024 * 1024)
                 is_vid = first["type"] == "video"
                 duration = first.get("duration", 0)
                 is_compressed = False
                 is_split = False
                 out_files = [target_file]
 
-                if is_vid and mb > active_limit:
-                    if config.ENABLE_VIDEO_COMPRESSION:
-                        logger.info(
-                            "Twitter video (%.1f MB) exceeds limit (%.0f MB); attempting compression...",
-                            mb,
-                            active_limit,
-                        )
-                        comp = self._compress_video_to_fit(target_file, temp_dir, duration=duration)
-                        if comp and comp.exists():
-                            target_file = comp
-                            out_files = [target_file]
-                            mb = target_file.stat().st_size / (1024 * 1024)
-                            is_compressed = True
-
-                    if not is_compressed and config.AUTO_SPLIT_OVERSIZED_VIDEOS:
-                        parts = self._split_video_into_parts(
-                            target_file,
-                            temp_dir,
-                            target_part_size_mb=(44.0 if active_limit <= 50.0 else None),
-                            duration=duration,
-                        )
-                        if len(parts) > 1:
-                            out_files = parts
-                            target_file = parts[0]
-                            is_split = True
-                            logger.info("Auto-split Twitter video into %d parts", len(parts))
-                        else:
-                            raise DownloaderError(
-                                f"Twitter video is {mb:.1f} MB, which exceeds the {active_limit:.0f} MB upload limit."
-                            )
-                    elif not is_compressed:
-                        raise DownloaderError(
-                            f"Twitter video is {mb:.1f} MB, which exceeds the {active_limit:.0f} MB upload limit."
-                        )
+                if is_vid:
+                    target_file, out_files, is_compressed, is_split, mb = self._enforce_size_or_split(
+                        target_file,
+                        temp_dir,
+                        duration=duration,
+                        media_type="video",
+                        platform_label="Twitter",
+                    )
+                else:
+                    mb = target_file.stat().st_size / (1024 * 1024)
 
                 thumb_file = self._extract_video_thumbnail(target_file, temp_dir) if is_vid else None
                 return {
@@ -1336,10 +1593,10 @@ class MediaDownloader:
                 }
             else:
                 files = [d["file"] for d in downloaded]
-                valid_files = [f for f in files if (f.stat().st_size / (1024 * 1024)) <= config.MAX_FILE_SIZE_MB]
+                valid_files = [f for f in files if (f.stat().st_size / (1024 * 1024)) <= active_limit]
                 if not valid_files:
                     raise DownloaderError(
-                        f"Media items exceed Telegram's {config.MAX_FILE_SIZE_MB:.0f} MB upload limit."
+                        f"Media items exceed Telegram's {active_limit:.0f} MB upload limit."
                     )
                 mb = sum(f.stat().st_size for f in valid_files) / (1024 * 1024)
                 return {
@@ -1353,6 +1610,8 @@ class MediaDownloader:
                     "thumbnail": downloaded[0].get("thumbnail"),
                     "filesize_mb": mb,
                 }
+        except DownloaderError:
+            raise
         except Exception as e:
             logger.warning("Error in Twitter extraction: %s", e)
 
@@ -1636,80 +1895,31 @@ class MediaDownloader:
             dl_headers["Cookie"] = f"ndus={ndus_cookie}"
 
         logger.info(f"Downloading TeraBox file '{safe_name}'...")
-        with requests.get(dlink, headers=dl_headers, stream=True, timeout=60) as resp:
-            resp.raise_for_status()
-            total_bytes = int(resp.headers.get("content-length", 0)) or expected_size
-            downloaded = 0
-            start_t = time.time()
-            last_t = start_t
-            last_bytes = 0
+        self._stream_download_file(
+            dlink,
+            out_path,
+            dl_headers,
+            progress_callback=progress_callback,
+            timeout=60,
+            expected_size=expected_size,
+        )
 
-            with open(out_path, "wb") as f:
-                for chunk in resp.iter_content(chunk_size=STREAM_CHUNK_SIZE):
-                    if chunk:
-                        f.write(chunk)
-                        downloaded += len(chunk)
-                        cur_t = time.time()
-                        if progress_callback and (cur_t - last_t >= 1.5 or (total_bytes and downloaded >= total_bytes)):
-                            elapsed = cur_t - last_t
-                            speed = (downloaded - last_bytes) / elapsed if elapsed > 0 else 0
-                            pct = (downloaded / total_bytes * 100) if total_bytes > 0 else 0
-                            rem = (total_bytes - downloaded) if total_bytes > 0 else 0
-                            eta = rem / speed if speed > 0 else 0
-                            last_t = cur_t
-                            last_bytes = downloaded
-                            progress_callback({
-                                "percent": pct,
-                                "downloaded": downloaded,
-                                "total": total_bytes,
-                                "speed": speed,
-                                "eta": eta,
-                            })
-
-        filesize_mb = out_path.stat().st_size / (1024 * 1024)
         is_vid = out_path.suffix.lower() in VIDEO_EXTS
         is_img = out_path.suffix.lower() in IMAGE_EXTS
-        is_comp = False
+        out_path, parts, is_comp, is_split, filesize_mb = self._enforce_size_or_split(
+            out_path,
+            temp_dir,
+            duration=0,
+            media_type="video" if is_vid else ("photo" if is_img else "video"),
+            platform_label="TeraBox",
+        )
 
-        # Attempt optional compression or zero-loss splitting if video exceeds configured limit
-        is_split = False
-        parts = [out_path]
-        if filesize_mb > config.MAX_FILE_SIZE_MB and is_vid and config.ENABLE_VIDEO_COMPRESSION:
-            logger.info("TeraBox video exceeds %.0fMB (%.1f MB), attempting fast compression...", config.MAX_FILE_SIZE_MB, filesize_mb)
-            compressed = self._compress_video_to_fit(out_path, temp_dir, duration=0)
-            if compressed and compressed.exists():
-                out_path = compressed
-                filesize_mb = out_path.stat().st_size / (1024 * 1024)
-                parts = [out_path]
-                is_comp = True
-
-        if not is_comp and filesize_mb > config.MAX_FILE_SIZE_MB and is_vid and config.AUTO_SPLIT_OVERSIZED_VIDEOS:
-            split_parts = self._split_video_into_parts(out_path, temp_dir)
-            if len(split_parts) > 1:
-                parts = split_parts
-                out_path = split_parts[0]
-                is_split = True
-                logger.info("Auto-split oversized TeraBox video into %d parts", len(parts))
-
-        if not is_split and not is_comp and filesize_mb > config.MAX_FILE_SIZE_MB:
-            raise DownloaderError(
-                f"File is too large for Telegram bot delivery ({filesize_mb:.1f} MB exceeds {config.MAX_FILE_SIZE_MB:.0f} MB limit)."
-            )
-
-        # Extract crisp thumbnail for video
+        # Extract crisp thumbnail and duration for video
         thumb_file = None
         duration = 0
         if is_vid:
             thumb_file = self._extract_video_thumbnail(out_path, temp_dir)
-            try:
-                cmd = [FFMPEG_EXE, "-i", str(out_path)]
-                p = subprocess.run(cmd, stderr=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True, timeout=10)
-                m = re.search(r"Duration:\s*(\d+):(\d+):(\d+\.\d+)", p.stderr)
-                if m:
-                    h, mn, s = m.groups()
-                    duration = int(h) * 3600 + int(mn) * 60 + float(s)
-            except Exception:
-                pass
+            duration = self._get_file_duration(out_path)
 
         out_type = "video" if is_vid else ("photo" if is_img else "video")
 
@@ -1784,8 +1994,7 @@ class MediaDownloader:
 
         # Tier 2: Public Resolver Gateways (thediskwala.com & playdiskwala.in)
         if not file_info:
-            import urllib.parse
-            encoded_url = urllib.parse.quote(url, safe="")
+            encoded_url = quote(url, safe="")
             free_endpoints = [
                 f"https://thediskwala.com/api/diskwala-free?url={encoded_url}",
                 f"https://playdiskwala.in/api/diskwala-free?url={encoded_url}",
@@ -1924,80 +2133,31 @@ class MediaDownloader:
         }
 
         logger.info(f"Downloading DiskWala file '{safe_name}'...")
-        with requests.get(dlink, headers=dl_headers, stream=True, timeout=60) as resp:
-            resp.raise_for_status()
-            total_bytes = int(resp.headers.get("content-length", 0)) or expected_size
-            downloaded = 0
-            start_t = time.time()
-            last_t = start_t
-            last_bytes = 0
+        self._stream_download_file(
+            dlink,
+            out_path,
+            dl_headers,
+            progress_callback=progress_callback,
+            timeout=60,
+            expected_size=expected_size,
+        )
 
-            with open(out_path, "wb") as f:
-                for chunk in resp.iter_content(chunk_size=STREAM_CHUNK_SIZE):
-                    if chunk:
-                        f.write(chunk)
-                        downloaded += len(chunk)
-                        cur_t = time.time()
-                        if progress_callback and (cur_t - last_t >= 1.5 or (total_bytes and downloaded >= total_bytes)):
-                            elapsed = cur_t - last_t
-                            speed = (downloaded - last_bytes) / elapsed if elapsed > 0 else 0
-                            pct = (downloaded / total_bytes * 100) if total_bytes > 0 else 0
-                            rem = (total_bytes - downloaded) if total_bytes > 0 else 0
-                            eta = rem / speed if speed > 0 else 0
-                            last_t = cur_t
-                            last_bytes = downloaded
-                            progress_callback({
-                                "percent": pct,
-                                "downloaded": downloaded,
-                                "total": total_bytes,
-                                "speed": speed,
-                                "eta": eta,
-                            })
-
-        filesize_mb = out_path.stat().st_size / (1024 * 1024)
         is_vid = out_path.suffix.lower() in VIDEO_EXTS
         is_img = out_path.suffix.lower() in IMAGE_EXTS
-        is_comp = False
+        out_path, parts, is_comp, is_split, filesize_mb = self._enforce_size_or_split(
+            out_path,
+            temp_dir,
+            duration=0,
+            media_type="video" if is_vid else ("photo" if is_img else "video"),
+            platform_label="DiskWala",
+        )
 
-        # Attempt optional compression or zero-loss splitting if video exceeds configured limit
-        is_split = False
-        parts = [out_path]
-        if filesize_mb > config.MAX_FILE_SIZE_MB and is_vid and config.ENABLE_VIDEO_COMPRESSION:
-            logger.info("DiskWala video exceeds %.0fMB (%.1f MB), attempting fast compression...", config.MAX_FILE_SIZE_MB, filesize_mb)
-            compressed = self._compress_video_to_fit(out_path, temp_dir, duration=0)
-            if compressed and compressed.exists():
-                out_path = compressed
-                filesize_mb = out_path.stat().st_size / (1024 * 1024)
-                parts = [out_path]
-                is_comp = True
-
-        if not is_comp and filesize_mb > config.MAX_FILE_SIZE_MB and is_vid and config.AUTO_SPLIT_OVERSIZED_VIDEOS:
-            split_parts = self._split_video_into_parts(out_path, temp_dir)
-            if len(split_parts) > 1:
-                parts = split_parts
-                out_path = split_parts[0]
-                is_split = True
-                logger.info("Auto-split oversized DiskWala video into %d parts", len(parts))
-
-        if not is_split and not is_comp and filesize_mb > config.MAX_FILE_SIZE_MB:
-            raise DownloaderError(
-                f"File is too large for Telegram bot delivery ({filesize_mb:.1f} MB exceeds {config.MAX_FILE_SIZE_MB:.0f} MB limit)."
-            )
-
-        # Extract crisp thumbnail for video
+        # Extract crisp thumbnail and duration for video
         thumb_file = None
         duration = 0
         if is_vid:
             thumb_file = self._extract_video_thumbnail(out_path, temp_dir)
-            try:
-                cmd = [FFMPEG_EXE, "-i", str(out_path)]
-                p = subprocess.run(cmd, stderr=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True, timeout=10)
-                m = re.search(r"Duration:\s*(\d+):(\d+):(\d+\.\d+)", p.stderr)
-                if m:
-                    h, mn, s = m.groups()
-                    duration = int(h) * 3600 + int(mn) * 60 + float(s)
-            except Exception:
-                pass
+            duration = self._get_file_duration(out_path)
 
         out_type = "video" if is_vid else ("photo" if is_img else "video")
 
@@ -2082,21 +2242,26 @@ class MediaDownloader:
             # 2. Check for Photo Carousel / Slide Images
             images = tt_data.get("images") or []
             if images:
-                img_paths = []
-                for idx, img_url in enumerate(images):
+                def _dl_tt_slide(item):
+                    idx, img_url = item
                     try:
                         i_resp = requests.get(img_url, headers=headers, timeout=15)
-                        if i_resp.status_code == 200:
+                        if i_resp.status_code == 200 and i_resp.content:
                             i_path = temp_dir / f"tiktok_{vid_id}_{idx+1}.jpg"
-                            with open(i_path, "wb") as f:
-                                f.write(i_resp.content)
-                            img_paths.append(i_path)
+                            i_path.write_bytes(i_resp.content)
+                            return idx, (sanitize_image_file(i_path) or i_path)
                     except Exception as e:
                         logger.debug(f"Failed to download TikTok slide image {idx}: {e}")
+                    return idx, None
+
+                img_paths: List[Path] = []
+                with ThreadPoolExecutor(max_workers=min(len(images), 5)) as pool:
+                    results = sorted(pool.map(_dl_tt_slide, enumerate(images[:10])), key=lambda x: x[0])
+                    img_paths = [p for _, p in results if p]
 
                 if img_paths:
                     return {
-                        "type": "album",
+                        "type": "album" if len(img_paths) > 1 else "photo",
                         "file_paths": img_paths,
                         "file_path": img_paths[0],
                         "dir_path": temp_dir,
@@ -2114,49 +2279,26 @@ class MediaDownloader:
                 return None
 
             video_path = temp_dir / f"tiktok_{vid_id}.mp4"
-            with requests.get(video_url, headers=headers, stream=True, timeout=30) as v_resp:
-                v_resp.raise_for_status()
-                total_bytes = int(v_resp.headers.get("content-length", 0)) or int(tt_data.get("hd_size") or tt_data.get("size") or 0)
-                downloaded = 0
-                start_t = time.time()
-                last_t = start_t
-                last_bytes = 0
+            expected_tt = int(tt_data.get("hd_size") or tt_data.get("size") or 0)
+            self._stream_download_file(
+                video_url,
+                video_path,
+                headers,
+                progress_callback=progress_callback,
+                timeout=45,
+                expected_size=expected_tt,
+            )
 
-                with open(video_path, "wb") as f:
-                    for chunk in v_resp.iter_content(chunk_size=STREAM_CHUNK_SIZE):
-                        if chunk:
-                            f.write(chunk)
-                            downloaded += len(chunk)
-                            cur_t = time.time()
-                            if progress_callback and (cur_t - last_t >= 1.5 or (total_bytes and downloaded >= total_bytes)):
-                                elapsed = cur_t - last_t
-                                speed = (downloaded - last_bytes) / elapsed if elapsed > 0 else 0
-                                pct = (downloaded / total_bytes * 100) if total_bytes > 0 else 0
-                                rem = (total_bytes - downloaded) if total_bytes > 0 else 0
-                                eta = rem / speed if speed > 0 else 0
-                                last_t = cur_t
-                                last_bytes = downloaded
-                                progress_callback({
-                                    "percent": pct,
-                                    "downloaded": downloaded,
-                                    "total": total_bytes,
-                                    "speed": speed,
-                                    "eta": eta,
-                                })
-
-            filesize_mb = video_path.stat().st_size / (1024 * 1024)
-            is_split = False
-            parts = [video_path]
+            video_path, parts, is_comp, is_split, filesize_mb = self._enforce_size_or_split(
+                video_path,
+                temp_dir,
+                duration=duration,
+                media_type="video",
+                platform_label="TikTok",
+            )
 
             if not thumb_file:
                 thumb_file = self._extract_video_thumbnail(video_path, temp_dir)
-
-            if filesize_mb > config.MAX_FILE_SIZE_MB and config.AUTO_SPLIT_OVERSIZED_VIDEOS:
-                split_parts = self._split_video_into_parts(video_path, temp_dir)
-                if len(split_parts) > 1:
-                    parts = split_parts
-                    video_path = split_parts[0]
-                    is_split = True
 
             return {
                 "type": "video",
@@ -2169,6 +2311,7 @@ class MediaDownloader:
                 "thumbnail": cover_url,
                 "thumb_file": thumb_file,
                 "filesize_mb": filesize_mb,
+                "is_compressed": is_comp,
                 "is_split": is_split,
             }
 
@@ -2475,37 +2618,7 @@ class MediaDownloader:
             title = meta_info.get("title") or "Instagram Post"
             author = meta_info.get("uploader") or "Instagram"
             duration = meta_info.get("duration", 0)
-
-            if len(downloaded_files) == 1:
-                target = downloaded_files[0]
-                mb = target.stat().st_size / (1024 * 1024)
-                is_single_vid = target.suffix.lower() in VIDEO_EXTS
-                thumb_file = self._extract_video_thumbnail(target, temp_dir) if is_single_vid else None
-                return {
-                    "type": "video" if is_single_vid else "photo",
-                    "file_path": target,
-                    "file_paths": [target],
-                    "dir_path": temp_dir,
-                    "title": title,
-                    "uploader": author,
-                    "duration": duration,
-                    "thumbnail": None,
-                    "thumb_file": thumb_file,
-                    "filesize_mb": mb,
-                }
-            else:
-                mb = sum(f.stat().st_size for f in downloaded_files) / (1024 * 1024)
-                return {
-                    "type": "album",
-                    "file_path": downloaded_files[0],
-                    "file_paths": downloaded_files,
-                    "dir_path": temp_dir,
-                    "title": title,
-                    "uploader": author,
-                    "duration": 0,
-                    "thumbnail": None,
-                    "filesize_mb": mb,
-                }
+            return self._package_media_files(downloaded_files, temp_dir, title, author, duration=duration)
         except Exception as e:
             logger.debug("SaveInsta extraction failed for %s: %s", shortcode, e)
             return None
@@ -2634,36 +2747,7 @@ class MediaDownloader:
                                     downloaded_files.append(res_f)
 
                     if downloaded_files:
-                        if len(downloaded_files) == 1:
-                            target = downloaded_files[0]
-                            mb = target.stat().st_size / (1024 * 1024)
-                            is_single_vid = target.suffix.lower() in VIDEO_EXTS
-                            thumb_file = self._extract_video_thumbnail(target, temp_dir) if is_single_vid else None
-                            return {
-                                "type": "video" if is_single_vid else "photo",
-                                "file_path": target,
-                                "file_paths": [target],
-                                "dir_path": temp_dir,
-                                "title": title,
-                                "uploader": author,
-                                "duration": duration,
-                                "thumbnail": None,
-                                "thumb_file": thumb_file,
-                                "filesize_mb": mb,
-                            }
-                        else:
-                            mb = sum(f.stat().st_size for f in downloaded_files) / (1024 * 1024)
-                            return {
-                                "type": "album",
-                                "file_path": downloaded_files[0],
-                                "file_paths": downloaded_files,
-                                "dir_path": temp_dir,
-                                "title": title,
-                                "uploader": author,
-                                "duration": 0,
-                                "thumbnail": None,
-                                "filesize_mb": mb,
-                            }
+                        return self._package_media_files(downloaded_files, temp_dir, title, author, duration=duration)
             except Exception as e:
                 logger.debug("Cobalt instance %s failed for %s: %s", inst, shortcode, e)
                 continue
@@ -2719,7 +2803,7 @@ class MediaDownloader:
         except Exception as e:
             logger.debug("Cobalt instagram extraction failed for %s: %s", shortcode, e)
 
-        # Strategy 1: Instaloader Engine (handles photos, multi-image carousels, videos, reels)
+        # Strategy 3: Instaloader Engine (handles photos, multi-image carousels, videos, reels)
         if instaloader:
             try:
                 L = instaloader.Instaloader(
@@ -2759,40 +2843,11 @@ class MediaDownloader:
                             media_files.append(valid_img)
 
                 if media_files:
-                    if len(media_files) == 1:
-                        target = media_files[0]
-                        mb = target.stat().st_size / (1024 * 1024)
-                        is_vid = target.suffix.lower() in VIDEO_EXTS
-                        thumb_file = self._extract_video_thumbnail(target, temp_dir) if is_vid else None
-                        return {
-                            "type": "video" if is_vid else "photo",
-                            "file_path": target,
-                            "file_paths": [target],
-                            "dir_path": temp_dir,
-                            "title": caption,
-                            "uploader": author,
-                            "duration": 0,
-                            "thumbnail": None,
-                            "thumb_file": thumb_file,
-                            "filesize_mb": mb,
-                        }
-                    else:
-                        mb = sum(f.stat().st_size for f in media_files) / (1024 * 1024)
-                        return {
-                            "type": "album",
-                            "file_path": media_files[0],
-                            "file_paths": media_files,
-                            "dir_path": temp_dir,
-                            "title": caption,
-                            "uploader": author,
-                            "duration": 0,
-                            "thumbnail": None,
-                            "filesize_mb": mb,
-                        }
+                    return self._package_media_files(media_files, temp_dir, caption, author)
             except Exception as e:
                 logger.debug("Instaloader extraction failed for %s: %s", shortcode, e)
 
-        # Strategy 2: gallery-dl engine with canonical clean URL
+        # Strategy 4: gallery-dl engine with canonical clean URL
         try:
             gdl_res = self._download_gallery_dl(canonical_url, temp_dir)
             if gdl_res:
@@ -2800,9 +2855,9 @@ class MediaDownloader:
         except Exception as e:
             logger.debug("gallery-dl instagram extraction failed for %s: %s", shortcode, e)
 
-        # Strategy 3: yt-dlp with TLS browser impersonation
+        # Strategy 5: yt-dlp with TLS browser impersonation
         try:
-            ydl_opts = self._get_ydl_base_opts(use_cookies=True)
+            ydl_opts = self._get_ydl_base_opts(use_cookies=True, use_impersonate=True, target_url=canonical_url)
             ydl_opts.update({
                 "paths": {"home": temp_dir.as_posix()},
                 "outtmpl": {"default": "%(id).30s.%(ext)s"},
@@ -3529,7 +3584,6 @@ class MediaDownloader:
                                 is_confirmed_silent = True
                             m_aud = re.search(r"audio_url=(https?%3A%2F%2F[^\s&\"']+)", href)
                             if m_aud:
-                                from urllib.parse import unquote
                                 discovered_audio_url = unquote(m_aud.group(1))
                             elif re.search(r"audio_url=(https?://[^\s&\"']+)", href):
                                 discovered_audio_url = re.search(r"audio_url=(https?://[^\s&\"']+)", href).group(1)
@@ -3568,7 +3622,6 @@ class MediaDownloader:
                             vid = extract_v_reddit_id(v_content)
                         m_vx_aud = re.search(r"audio_url=(https?%3A%2F%2F[^\s&\"']+)", v_content)
                         if m_vx_aud:
-                            from urllib.parse import unquote
                             discovered_audio_url = unquote(m_vx_aud.group(1))
                         elif re.search(r"audio_url=(https?://[^\s&\"']+)", v_content):
                             discovered_audio_url = re.search(r"audio_url=(https?://[^\s&\"']+)", v_content).group(1)
@@ -3633,7 +3686,7 @@ class MediaDownloader:
         # 5. HLS Playlist extraction via yt-dlp
         if vid and yt_dlp:
             hls_url = f"https://v.redd.it/{vid}/HLSPlaylist.m3u8"
-            ydl_opts = self._get_ydl_base_opts()
+            ydl_opts = self._get_ydl_base_opts(for_audio=True, target_url=hls_url)
             ydl_opts.update({
                 "paths": {"home": temp_dir.as_posix()},
                 "outtmpl": {"default": "%(id).30s.%(ext)s"},
@@ -3651,22 +3704,9 @@ class MediaDownloader:
                     },
                 ],
             })
-            if progress_callback:
-                def _hook(d):
-                    if d.get("status") == "downloading":
-                        total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
-                        downloaded = d.get("downloaded_bytes") or 0
-                        speed = d.get("speed") or 0
-                        eta = d.get("eta") or 0
-                        percent = (downloaded / total * 100) if total > 0 else 0
-                        progress_callback({
-                            "percent": percent,
-                            "downloaded": downloaded,
-                            "total": total,
-                            "speed": speed,
-                            "eta": eta,
-                        })
-                ydl_opts["progress_hooks"] = [_hook]
+            hooks = self._make_ytdlp_progress_hook(progress_callback)
+            if hooks:
+                ydl_opts["progress_hooks"] = hooks
 
             try:
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -3783,7 +3823,6 @@ class MediaDownloader:
                 }
 
         # 2. Repository ZIP archive download
-        from urllib.parse import urlparse
         path = urlparse(url).path.strip("/")
         if path.endswith(".git"):
             path = path[:-4]
@@ -3973,15 +4012,13 @@ class MediaDownloader:
                     logger.debug("SaveInsta profile avatar fetch error: %s", se)
 
             # Strategy A: Session-authenticated web profile info API
-            if client and (getattr(config, "INSTAGRAM_SESSION_ID", "") or getattr(config, "INSTAGRAM_COOKIES", "")):
+            ig_sess_id = os.getenv("INSTAGRAM_SESSION_ID", "").strip()
+            if client and (ig_sess_id or os.getenv("INSTAGRAM_COOKIES", "").strip()):
                 try:
                     ig_headers = dict(headers)
                     ig_headers["X-IG-App-ID"] = "936619743392459"
-                    cookie_header = ""
-                    if getattr(config, "INSTAGRAM_SESSION_ID", ""):
-                        cookie_header = f"sessionid={config.INSTAGRAM_SESSION_ID}; "
-                    if cookie_header:
-                        ig_headers["Cookie"] = cookie_header
+                    if ig_sess_id:
+                        ig_headers["Cookie"] = f"sessionid={ig_sess_id}; "
                     r = client.get(
                         f"https://www.instagram.com/api/v1/users/web_profile_info/?username={username}",
                         headers=ig_headers,
@@ -4219,7 +4256,9 @@ class MediaDownloader:
         with open(out_file, "wb") as f:
             f.write(content)
 
-        valid_file = sanitize_image_file(out_file) or out_file
+        valid_file = sanitize_image_file(out_file)
+        if not valid_file or not valid_file.exists():
+            raise DownloaderError(f"Profile picture for @{username} was invalid or could not be decoded.")
         valid_file = enhance_profile_avatar(valid_file, min_dimension=1080)
         mb = valid_file.stat().st_size / (1024 * 1024)
 
@@ -4417,36 +4456,8 @@ class MediaDownloader:
                 return None
 
             uploader = detect_platform(url)
-            if len(media_files) == 1:
-                target = media_files[0]
-                mb = target.stat().st_size / (1024 * 1024)
-                is_vid = target.suffix.lower() in VIDEO_EXTS
-                thumb_file = self._extract_video_thumbnail(target, temp_dir) if is_vid else None
-                return {
-                    "type": "video" if is_vid else "photo",
-                    "file_path": target,
-                    "file_paths": [target],
-                    "dir_path": temp_dir,
-                    "title": f"{uploader} Post",
-                    "uploader": uploader,
-                    "duration": 0,
-                    "thumbnail": None,
-                    "thumb_file": thumb_file,
-                    "filesize_mb": mb,
-                }
-            else:
-                mb = sum(f.stat().st_size for f in media_files) / (1024 * 1024)
-                return {
-                    "type": "album",
-                    "file_path": media_files[0],
-                    "file_paths": media_files,
-                    "dir_path": temp_dir,
-                    "title": f"{uploader} Album",
-                    "uploader": uploader,
-                    "duration": 0,
-                    "thumbnail": None,
-                    "filesize_mb": mb,
-                }
+            post_title = f"{uploader} Post" if len(media_files) == 1 else f"{uploader} Album"
+            return self._package_media_files(media_files, temp_dir, post_title, uploader)
         except Exception as e:
             logger.warning(f"gallery-dl error: {e}")
 
@@ -4458,15 +4469,7 @@ class MediaDownloader:
         Calculates optimal video & audio bitrates based on duration.
         """
         if duration <= 0:
-            try:
-                cmd = [FFMPEG_EXE, "-i", str(input_path)]
-                proc = subprocess.run(cmd, stderr=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True, timeout=10)
-                match = re.search(r"Duration:\s*(\d+):(\d+):(\d+\.\d+)", proc.stderr)
-                if match:
-                    hours, mins, secs = match.groups()
-                    duration = int(hours) * 3600 + int(mins) * 60 + float(secs)
-            except Exception:
-                duration = 600
+            duration = self._get_file_duration(input_path) or 600
 
         if duration <= 0:
             duration = 600
@@ -4548,25 +4551,7 @@ class MediaDownloader:
             return [input_path]
 
         if duration <= 0:
-            try:
-                cmd = ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(input_path)]
-                res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=10)
-                dur_str = res.stdout.strip()
-                if dur_str:
-                    duration = float(dur_str)
-            except Exception:
-                duration = 0
-
-        if duration <= 0:
-            try:
-                cmd = [FFMPEG_EXE, "-i", str(input_path)]
-                proc = subprocess.run(cmd, stderr=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True, timeout=15)
-                m = re.search(r"Duration:\s*(\d+):(\d+):(\d+\.\d+)", proc.stderr)
-                if m:
-                    h, mn, s = m.groups()
-                    duration = int(h) * 3600 + int(mn) * 60 + float(s)
-            except Exception:
-                duration = 0
+            duration = self._get_file_duration(input_path)
 
         if duration <= 0:
             duration = max(30.0, filesize_mb / 1.5)
@@ -4610,6 +4595,86 @@ class MediaDownloader:
 
         return [input_path]
 
+    def _get_ytdlp_attempts(self, url: str) -> List[Dict[str, Any]]:
+        """Build a resilient client/cookie retry ladder tailored to the target platform."""
+        is_yt = is_youtube_url(url)
+        has_cookies = self._is_valid_cookie_file(getattr(config, "COOKIES_FILE", None))
+
+        if is_yt:
+            attempts: List[Dict[str, Any]] = []
+            if has_cookies:
+                attempts.append({"use_cookies": True, "clients": None, "impersonate": False})
+            # Cookie-less yt-dlp smart default (tv_samsung/visionos/web with EJS, or visionos without JS)
+            attempts.append({"use_cookies": False, "clients": None, "impersonate": False})
+            # Modern 2026 Innertube fallback tiers (avoiding deprecated tv_embedded / PO-locked android/ios)
+            attempts.append({"use_cookies": False, "clients": ["tv_samsung", "visionos", "web_embedded"], "impersonate": False})
+            attempts.append({"use_cookies": False, "clients": ["visionos", "tv", "android_vr"], "impersonate": False})
+            attempts.append({"use_cookies": False, "clients": ["web_safari", "tv_downgraded", "mweb"], "impersonate": True})
+            return attempts
+
+        attempts = [{"use_cookies": True, "clients": None, "impersonate": True}]
+        if has_cookies:
+            attempts.append({"use_cookies": False, "clients": None, "impersonate": True})
+        attempts.append({"use_cookies": False, "clients": None, "impersonate": False})
+        return attempts
+
+    def _run_ytdlp_with_retries(
+        self,
+        url: str,
+        build_opts_fn: Callable[[Dict[str, Any]], Dict[str, Any]],
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[Exception]]:
+        """Execute yt-dlp extraction across the platform retry ladder."""
+        attempts = self._get_ytdlp_attempts(url)
+        info = None
+        last_err: Optional[Exception] = None
+
+        retry_keywords = (
+            "sign in",
+            "bot",
+            "confirm you",
+            "cookie",
+            "login",
+            "authentication",
+            "account authentication",
+            "po token",
+            "js challenge",
+            "n challenge",
+            "429",
+            "400",
+            "403",
+            "forbidden",
+            "netscape",
+            "precondition check failed",
+            "failed to extract any player response",
+            "requested format is not available",
+            "unable to download api page",
+            "http error",
+            "unavailable",
+            "formats",
+        )
+
+        for att_idx, att in enumerate(attempts):
+            cur_opts = build_opts_fn(att)
+            try:
+                with yt_dlp.YoutubeDL(cur_opts) as ydl:
+                    info = ydl.extract_info(url, download=True)
+                return info, None
+            except Exception as err:
+                last_err = err
+                err_str = str(err).lower()
+                is_retryable = any(k in err_str for k in retry_keywords)
+                if is_retryable and att_idx < len(attempts) - 1:
+                    logger.warning(
+                        "yt-dlp attempt %d/%d failed (%s); retrying with next client tier...",
+                        att_idx + 1,
+                        len(attempts),
+                        err,
+                    )
+                    continue
+                break
+
+        return info, last_err
+
     def _download_ytdlp(
         self,
         url: str,
@@ -4617,7 +4682,7 @@ class MediaDownloader:
         resolution: Optional[int] = None,
         progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
     ) -> Dict[str, Any]:
-        """Download media using yt-dlp with optional resolution tier."""
+        """Download media using yt-dlp with optional resolution tier and modern YouTube EJS fallbacks."""
         # Safety guard: Never invoke yt-dlp directly on reddit.com (causes Account authentication is required)
         if is_reddit_url(url) and not ("v.redd.it" in url or "hlsplaylist" in url.lower()):
             reddit_res = self._download_reddit(url, temp_dir, progress_callback)
@@ -4625,110 +4690,36 @@ class MediaDownloader:
                 return reddit_res
             raise DownloaderError("Unable to extract media from this Reddit post. Please ensure the post is public and contains active video or photo media.")
 
-        ydl_opts = self._get_ydl_base_opts()
-
         if resolution and resolution > 0:
-            # Respect the selected resolution, but do not filter by individual
-            # stream filesize: separate video/audio streams can exceed that
-            # threshold even when the final merged file is suitable.
             format_spec = (
+                f"bestvideo[height<={resolution}][ext=mp4]+bestaudio[ext=m4a]/"
                 f"bestvideo[height<={resolution}]+bestaudio/"
                 f"best[height<={resolution}]"
             )
         else:
-            # Download the source's highest available stream
-            format_spec = "bestvideo+bestaudio/best"
+            format_spec = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
 
-        ydl_opts.update({
-            "paths": {"home": temp_dir.as_posix()},
-            "outtmpl": {"default": "%(id).30s.%(ext)s"},
-            "format": format_spec,
-        })
+        hooks = self._make_ytdlp_progress_hook(progress_callback)
 
-        if progress_callback:
-            def _hook(d):
-                if d.get("status") == "downloading":
-                    total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
-                    downloaded = d.get("downloaded_bytes") or 0
-                    speed = d.get("speed") or 0
-                    eta = d.get("eta") or 0
-                    percent = (downloaded / total * 100) if total > 0 else 0
-                    progress_callback({
-                        "percent": percent,
-                        "downloaded": downloaded,
-                        "total": total,
-                        "speed": speed,
-                        "eta": eta,
-                    })
-
-            ydl_opts["progress_hooks"] = [_hook]
-
-        is_youtube = ("youtube.com" in url.lower() or "youtu.be" in url.lower())
-        has_cookies = self._is_valid_cookie_file(getattr(config, "COOKIES_FILE", None))
-
-        attempts = [{"use_cookies": True, "clients": None}]
-        if has_cookies:
-            # Fallback to cookie-less attempt if cookies fail or are rejected
-            attempts.append({"use_cookies": False, "clients": None})
-        if is_youtube:
-            attempts.append({"use_cookies": False, "clients": ["web", "mweb"]})
-            attempts.append({"use_cookies": False, "clients": ["tv_embedded", "android", "ios"]})
-
-        info = None
-        ytdl_dl_err = None
-
-        for att_idx, att in enumerate(attempts):
+        def _build_opts(att: Dict[str, Any]) -> Dict[str, Any]:
             cur_opts = self._get_ydl_base_opts(
                 use_cookies=att["use_cookies"],
                 youtube_clients=att["clients"],
+                use_impersonate=att.get("impersonate", False),
+                for_audio=False,
+                target_url=url,
             )
             cur_opts.update({
                 "paths": {"home": temp_dir.as_posix()},
                 "outtmpl": {"default": "%(id).30s.%(ext)s"},
                 "format": format_spec,
+                "merge_output_format": "mp4",
             })
-            if progress_callback:
-                cur_opts["progress_hooks"] = ydl_opts.get("progress_hooks", [])
+            if hooks:
+                cur_opts["progress_hooks"] = hooks
+            return cur_opts
 
-            try:
-                with yt_dlp.YoutubeDL(cur_opts) as ydl:
-                    info = ydl.extract_info(url, download=True)
-                ytdl_dl_err = None
-                break
-            except Exception as err:
-                ytdl_dl_err = err
-                err_str = str(err).lower()
-                is_retryable = any(
-                    k in err_str
-                    for k in (
-                        "sign in",
-                        "bot",
-                        "confirm you",
-                        "cookie",
-                        "login",
-                        "authentication",
-                        "account authentication",
-                        "429",
-                        "400",
-                        "403",
-                        "forbidden",
-                        "netscape",
-                        "precondition check failed",
-                        "failed to extract any player response",
-                        "requested format is not available",
-                        "unable to download api page",
-                        "http error",
-                        "unavailable",
-                    )
-                )
-                if is_retryable and att_idx < len(attempts) - 1:
-                    logger.warning(
-                        "Download attempt %d failed (%s); retrying with alternative configuration...",
-                        att_idx + 1,
-                        err,
-                    )
-                    continue
-                break
+        info, ytdl_dl_err = self._run_ytdlp_with_retries(url, _build_opts)
 
         if ytdl_dl_err:
             # If download failed because there are no video formats (e.g. photo post or image carousel),
@@ -4736,7 +4727,7 @@ class MediaDownloader:
             if requests and ("no video format" in str(ytdl_dl_err).lower() or "formats" in str(ytdl_dl_err).lower()):
                 logger.info("No video formats found in yt-dlp, attempting image/carousel metadata download...")
                 try:
-                    opts_meta = self._get_ydl_base_opts()
+                    opts_meta = self._get_ydl_base_opts(use_impersonate=True, target_url=url)
                     opts_meta["skip_download"] = True
                     with yt_dlp.YoutubeDL(opts_meta) as ydl_meta:
                         info = ydl_meta.extract_info(url, download=False)
@@ -4749,18 +4740,22 @@ class MediaDownloader:
                                 fpath = temp_dir / f"post_{idx}{ext}"
                                 r = requests.get(img_u, timeout=25)
                                 if r.status_code == 200 and r.content:
-                                    with open(fpath, "wb") as f:
-                                        f.write(r.content)
+                                    fpath.write_bytes(r.content)
                     elif info and (info.get("url") or info.get("thumbnail")):
                         img_u = info.get("url") or info.get("thumbnail")
                         fpath = temp_dir / "post_photo.jpg"
                         r = requests.get(img_u, timeout=25)
                         if r.status_code == 200 and r.content:
-                            with open(fpath, "wb") as f:
-                                f.write(r.content)
+                            fpath.write_bytes(r.content)
                 except Exception:
                     pass
             if not list(temp_dir.glob("*")):
+                err_lower = str(ytdl_dl_err).lower()
+                if is_youtube_url(url) and any(k in err_lower for k in ("sign in", "bot", "confirm you", "po token", "cookies")):
+                    raise DownloaderError(
+                        "YouTube blocked unauthenticated access from this server IP. "
+                        "Upload fresh YouTube cookies via /cookies (or ensure Deno + yt-dlp-ejs are installed)."
+                    )
                 raise ytdl_dl_err
 
         files = [f for f in temp_dir.glob("*") if f.is_file()]
@@ -4797,58 +4792,23 @@ class MediaDownloader:
             media_type = "video"
             out_files = [target_file]
 
-        filesize = sum(f.stat().st_size for f in out_files)
-        filesize_mb = filesize / (1024 * 1024)
         duration = (info or {}).get("duration", 0)
         is_compressed = False
         is_split = False
 
-        active_limit = config.get_max_upload_mb() if hasattr(config, "get_max_upload_mb") else (2000.0 if config.LOCAL_BOT_API_URL else 50.0)
-
-        # Check Telegram file limit: attempt optional compression or zero-loss auto-splitting
-        if filesize_mb > active_limit:
-            if media_type == "video":
-                if config.ENABLE_VIDEO_COMPRESSION:
-                    logger.info(
-                        "Video size (%.1f MB) exceeds limit (%.0f MB); attempting compression...",
-                        filesize_mb,
-                        active_limit,
-                    )
-                    compressed = self._compress_video_to_fit(target_file, temp_dir, duration)
-                    if compressed and compressed.exists():
-                        target_file = compressed
-                        out_files = [target_file]
-                        filesize_mb = target_file.stat().st_size / (1024 * 1024)
-                        is_compressed = True
-
-                if not is_compressed and config.AUTO_SPLIT_OVERSIZED_VIDEOS:
-                    split_parts = self._split_video_into_parts(
-                        target_file,
-                        temp_dir,
-                        target_part_size_mb=(44.0 if active_limit <= 50.0 else None),
-                        duration=duration,
-                    )
-                    if len(split_parts) > 1:
-                        out_files = split_parts
-                        target_file = split_parts[0]
-                        is_split = True
-                        logger.info("Auto-split video into %d parts", len(split_parts))
-                    else:
-                        dur_mins = int(duration // 60) if duration else 0
-                        dur_msg = f" (~{dur_mins} mins)" if dur_mins > 0 else ""
-                        raise DownloaderError(
-                            f"Original video is {filesize_mb:.1f} MB, which exceeds the {active_limit:.0f} MB limit{dur_msg}."
-                        )
-                elif not is_compressed:
-                    dur_mins = int(duration // 60) if duration else 0
-                    dur_msg = f" (~{dur_mins} mins)" if dur_mins > 0 else ""
-                    raise DownloaderError(
-                        f"Original video is {filesize_mb:.1f} MB, which exceeds the {active_limit:.0f} MB limit{dur_msg}."
-                    )
-            else:
-                raise DownloaderError(
-                    f"Media size is {filesize_mb:.1f} MB, which exceeds the {active_limit:.0f} MB limit."
-                )
+        if media_type == "album":
+            active_limit = config.get_max_upload_mb() if hasattr(config, "get_max_upload_mb") else float(config.MAX_FILE_SIZE_MB)
+            filesize_mb = sum(f.stat().st_size for f in out_files) / (1024 * 1024)
+            if filesize_mb > active_limit:
+                raise DownloaderError(f"Media size is {filesize_mb:.1f} MB, which exceeds the {active_limit:.0f} MB limit.")
+        else:
+            target_file, out_files, is_compressed, is_split, filesize_mb = self._enforce_size_or_split(
+                target_file,
+                temp_dir,
+                duration=duration,
+                media_type=media_type,
+                platform_label=detect_platform(url),
+            )
 
         title = (info or {}).get("title", "Video")
         uploader = (info or {}).get("uploader") or (info or {}).get("channel", "Unknown")
@@ -4887,21 +4847,21 @@ class MediaDownloader:
     ) -> Dict[str, Any]:
         """
         Main media downloader entrypoint.
-        Routes to Twitter fast extractor, yt-dlp (YouTube, Pinterest video, Instagram, TikTok, etc.),
-        and specialized fallbacks (Pinterest photo downloader, gallery-dl).
+        Routes to specialized extractors (Profile, GitHub, TeraBox, DiskWala, Twitter, TikTok,
+        Instagram, Reddit) and universal yt-dlp + gallery-dl fallbacks.
         """
         temp_dir = Path(tempfile.mkdtemp(dir=str(self.download_dir)))
 
-        # Resolve Pinterest pin.it redirects upfront
-        if is_pinterest_url(url):
+        # Normalize platform URLs upfront
+        if is_youtube_url(url):
+            url = normalize_youtube_url(url)
+        elif is_pinterest_url(url):
             url = resolve_pinterest_url(url)
-
-        # Resolve Reddit mobile share links upfront
-        if is_reddit_url(url):
+        elif is_reddit_url(url):
             url = resolve_reddit_url(url)
 
         try:
-            # Profile & Avatar links (Instagram, GitHub, Telegram, X/Twitter, YouTube, TikTok, Reddit, Pinterest, Threads)
+            # Profile & Avatar links
             if is_profile_url(url):
                 parsed = parse_profile_input(url)
                 if parsed:
@@ -4916,7 +4876,7 @@ class MediaDownloader:
                 if img_res:
                     return img_res
 
-            # 0. Specialized GitHub Downloader (repositories as zip, releases, and raw assets)
+            # 0. Specialized GitHub Downloader
             if is_github_url(url):
                 return await asyncio.to_thread(self._download_github, url, temp_dir, progress_callback)
 
@@ -4928,41 +4888,49 @@ class MediaDownloader:
             if is_diskwala_url(url):
                 return await asyncio.to_thread(self._download_diskwala, url, temp_dir, progress_callback)
 
-            # 3. Specialized Twitter / X Downloader (direct photo/video/album extraction)
+            # 3. Specialized Twitter / X Downloader
             if is_twitter_url(url):
                 try:
                     tw_res = await asyncio.to_thread(self._download_twitter, url, temp_dir)
                     if tw_res:
                         return tw_res
+                except DownloaderError:
+                    raise
                 except Exception as e:
                     logger.warning(f"Twitter engine error, trying fallback: {e}")
 
-            # 4. Specialized TikTok Downloader (watermark-free direct API with regional ISP bypass)
+            # 4. Specialized TikTok Downloader
             if is_tiktok_url(url):
                 try:
                     tt_res = await asyncio.to_thread(self._download_tiktok, url, temp_dir, progress_callback)
                     if tt_res:
                         return tt_res
+                except DownloaderError:
+                    raise
                 except Exception as e:
                     logger.warning(f"TikTok direct engine error, trying fallback: {e}")
 
-            # 5. Specialized Instagram Downloader (photos, multi-image carousels, reels)
+            # 5. Specialized Instagram Downloader
             if is_instagram_url(url):
                 try:
                     ig_res = await asyncio.to_thread(self._download_instagram, url, temp_dir)
                     if ig_res:
                         return ig_res
+                except DownloaderError:
+                    raise
                 except Exception as e:
                     logger.warning(f"Instagram engine error, trying fallback: {e}")
 
-            # 6. Specialized Reddit Downloader (videos with merged audio, single images, photo galleries)
+            # 6. Specialized Reddit Downloader
             if is_reddit_url(url):
                 try:
                     red_res = await asyncio.to_thread(self._download_reddit, url, temp_dir, progress_callback)
                     if red_res:
                         return red_res
+                except DownloaderError:
+                    raise
                 except Exception as e:
-                    logger.warning(f"Reddit specialized extractor error, trying fallback: {e}")
+                    logger.warning(f"Reddit specialized extractor error: {e}")
 
                 raise DownloaderError(
                     "Unable to extract media from this Reddit post. Please ensure the link is public and contains downloadable video or image media."
@@ -4974,34 +4942,24 @@ class MediaDownloader:
                 if art_res:
                     return art_res
 
-            # 7. Main yt-dlp download (handles YouTube, Instagram, TikTok, Reddit, Pinterest, Facebook, etc.)
+            # 7. Main yt-dlp download (handles YouTube, Facebook, Vimeo, Pinterest video, etc.)
             try:
                 return await asyncio.to_thread(self._download_ytdlp, url, temp_dir, resolution, progress_callback)
+            except DownloaderError:
+                raise
             except Exception as ytdl_err:
                 logger.info(f"yt-dlp attempt failed for {url}: {ytdl_err}")
 
-                # 4. Fallback to specialized Pinterest handler (for image pins or pins with no video streams)
                 if is_pinterest_url(url) and Pinterest:
                     try:
                         return await asyncio.to_thread(self._download_pinterest, url, temp_dir)
                     except Exception as pin_err:
                         logger.warning(f"Pinterest fallback error: {pin_err}")
 
-                # 5. Secondary fallback to Instagram extractor
-                if is_instagram_url(url):
-                    try:
-                        ig_res = await asyncio.to_thread(self._download_instagram, url, temp_dir)
-                        if ig_res:
-                            return ig_res
-                    except Exception as ig_err:
-                        logger.warning(f"Instagram fallback error: {ig_err}")
-
-                # 6. Fallback to gallery-dl for posts without video streams (Instagram photos, carousels, Pinterest images)
                 gdl_res = await asyncio.to_thread(self._download_gallery_dl, url, temp_dir)
                 if gdl_res:
                     return gdl_res
 
-                # 7. Fallback to webpage/article extraction ONLY if link is classified as article
                 if detect_link_type(url) == "article":
                     art_res = await asyncio.to_thread(self._extract_webpage_article, url, temp_dir)
                     if art_res:
@@ -5028,10 +4986,11 @@ class MediaDownloader:
         """
         Download audio as 192k MP3 with embedded metadata & official album art.
         """
-        if is_pinterest_url(url):
+        if is_youtube_url(url):
+            url = normalize_youtube_url(url)
+        elif is_pinterest_url(url):
             url = resolve_pinterest_url(url)
-
-        if is_reddit_url(url):
+        elif is_reddit_url(url):
             url = resolve_reddit_url(url)
 
         temp_dir = Path(tempfile.mkdtemp(dir=str(self.download_dir)))
@@ -5059,118 +5018,48 @@ class MediaDownloader:
                 "Unable to extract audio from this Reddit post. Please ensure the post contains an active video with sound."
             )
 
-        ydl_opts = self._get_ydl_base_opts()
-        ydl_opts.update({
-            "paths": {"home": temp_dir.as_posix()},
-            "outtmpl": {"default": "%(id).30s.%(ext)s"},
-            "format": "bestaudio/best",
-            "writethumbnail": True,
-            "postprocessors": [
-                {
-                    "key": "FFmpegExtractAudio",
-                    "preferredcodec": "mp3",
-                    "preferredquality": "192",
-                },
-                {
-                    "key": "FFmpegMetadata",
-                    "add_metadata": True,
-                },
-            ],
-        })
+        hooks = self._make_ytdlp_progress_hook(progress_callback)
 
-        if progress_callback:
-            def _hook(d):
-                if d.get("status") == "downloading":
-                    total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
-                    downloaded = d.get("downloaded_bytes") or 0
-                    speed = d.get("speed") or 0
-                    eta = d.get("eta") or 0
-                    percent = (downloaded / total * 100) if total > 0 else 0
-                    progress_callback({
-                        "percent": percent,
-                        "downloaded": downloaded,
-                        "total": total,
-                        "speed": speed,
-                        "eta": eta,
-                    })
+        def _build_audio_opts(att: Dict[str, Any]) -> Dict[str, Any]:
+            cur_opts = self._get_ydl_base_opts(
+                use_cookies=att["use_cookies"],
+                youtube_clients=att["clients"],
+                use_impersonate=att.get("impersonate", False),
+                for_audio=True,
+                target_url=url,
+            )
+            cur_opts.update({
+                "paths": {"home": temp_dir.as_posix()},
+                "outtmpl": {"default": "%(id).30s.%(ext)s"},
+                "format": "bestaudio/best",
+                "writethumbnail": True,
+                "postprocessors": [
+                    {
+                        "key": "FFmpegExtractAudio",
+                        "preferredcodec": "mp3",
+                        "preferredquality": "192",
+                    },
+                    {
+                        "key": "FFmpegMetadata",
+                        "add_metadata": True,
+                    },
+                ],
+            })
+            if hooks:
+                cur_opts["progress_hooks"] = hooks
+            return cur_opts
 
-            ydl_opts["progress_hooks"] = [_hook]
-
-        def _download():
-            is_youtube = ("youtube.com" in url.lower() or "youtu.be" in url.lower())
-            has_cookies = self._is_valid_cookie_file(getattr(config, "COOKIES_FILE", None))
-
-            attempts = [{"use_cookies": True, "clients": None}]
-            if has_cookies:
-                attempts.append({"use_cookies": False, "clients": None})
-            if is_youtube:
-                attempts.append({"use_cookies": False, "clients": ["web", "mweb"]})
-                attempts.append({"use_cookies": False, "clients": ["tv_embedded", "android", "ios"]})
-
-            for att_idx, att in enumerate(attempts):
-                cur_opts = self._get_ydl_base_opts(
-                    use_cookies=att["use_cookies"],
-                    youtube_clients=att["clients"],
-                )
-                cur_opts.update({
-                    "paths": {"home": temp_dir.as_posix()},
-                    "outtmpl": {"default": "%(id).30s.%(ext)s"},
-                    "format": "bestaudio/best",
-                    "writethumbnail": True,
-                    "postprocessors": [
-                        {
-                            "key": "FFmpegExtractAudio",
-                            "preferredcodec": "mp3",
-                            "preferredquality": "192",
-                        },
-                        {
-                            "key": "FFmpegMetadata",
-                            "add_metadata": True,
-                        },
-                    ],
-                })
-                if progress_callback:
-                    cur_opts["progress_hooks"] = ydl_opts.get("progress_hooks", [])
-
-                try:
-                    with yt_dlp.YoutubeDL(cur_opts) as ydl:
-                        return ydl.extract_info(url, download=True)
-                except Exception as e:
-                    err_str = str(e).lower()
-                    is_retryable = any(
-                        k in err_str
-                        for k in (
-                            "sign in",
-                            "bot",
-                            "confirm you",
-                            "cookie",
-                            "login",
-                            "authentication",
-                            "account authentication",
-                            "429",
-                            "400",
-                            "403",
-                            "forbidden",
-                            "netscape",
-                            "precondition check failed",
-                            "failed to extract any player response",
-                            "requested format is not available",
-                            "unable to download api page",
-                            "http error",
-                            "unavailable",
-                        )
-                    )
-                    if is_retryable and att_idx < len(attempts) - 1:
-                        logger.warning("Audio download attempt %d failed (%s), retrying with alternative configuration...", att_idx + 1, e)
-                        continue
-                    raise
-
-        try:
-            info = await asyncio.to_thread(_download)
-        except Exception as e:
+        info, err = await asyncio.to_thread(self._run_ytdlp_with_retries, url, _build_audio_opts)
+        if err:
             shutil.rmtree(temp_dir, ignore_errors=True)
-            logger.error(f"Audio download failed: {e}")
-            raise DownloaderError(f"Audio download failed: {e}")
+            logger.error(f"Audio download failed: {err}")
+            err_lower = str(err).lower()
+            if is_youtube_url(url) and any(k in err_lower for k in ("sign in", "bot", "confirm you", "po token", "cookies")):
+                raise DownloaderError(
+                    "YouTube blocked unauthenticated audio extraction from this server IP. "
+                    "Upload fresh YouTube cookies via /cookies (or ensure Deno + yt-dlp-ejs are installed)."
+                )
+            raise DownloaderError(f"Audio download failed: {err}")
 
         mp3_files = list(temp_dir.glob("*.mp3"))
         if not mp3_files:
@@ -5179,10 +5068,11 @@ class MediaDownloader:
 
         target_file = mp3_files[0]
         filesize_mb = target_file.stat().st_size / (1024 * 1024)
+        active_limit = config.get_max_upload_mb() if hasattr(config, "get_max_upload_mb") else float(config.MAX_FILE_SIZE_MB)
 
-        if filesize_mb > config.MAX_FILE_SIZE_MB:
+        if filesize_mb > active_limit:
             shutil.rmtree(temp_dir, ignore_errors=True)
-            raise DownloaderError(f"Audio file is too large for Telegram ({filesize_mb:.1f} MB > {config.MAX_FILE_SIZE_MB:.0f} MB limit).")
+            raise DownloaderError(f"Audio file is too large for Telegram ({filesize_mb:.1f} MB > {active_limit:.0f} MB limit).")
 
         # Process thumbnail for Telegram audio player cover art
         thumb_file = None
