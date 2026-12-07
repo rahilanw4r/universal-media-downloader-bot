@@ -460,6 +460,7 @@ class TestDownloader(unittest.TestCase):
                     _, start_kb = bot._build_start_view(DummyTelegramUser(1, "u", "User"), "mybot")
                     start_urls = [btn.url for row in start_kb.inline_keyboard for btn in row if btn.url]
                     start_labels = [btn.text for row in start_kb.inline_keyboard for btn in row]
+                    start_cbs = [btn.callback_data for row in start_kb.inline_keyboard for btn in row if btn.callback_data]
                     self.assertNotIn("https://t.me/ModRepository", start_urls)
                     self.assertNotIn("https://t.me/WallpapersRepository", start_urls)
                     self.assertIn("💬 Contact Dev", start_labels)
@@ -468,19 +469,22 @@ class TestDownloader(unittest.TestCase):
                     self.assertNotIn("📊 Stats", start_labels)
                     self.assertNotIn("📊 Admin Stats", start_labels)
                     self.assertNotIn("🚀 Server", start_labels)
+                    self.assertNotIn("ℹ️ About", start_labels)
+                    self.assertNotIn("open_about", start_cbs)
 
-                    # Even for admins, /start must not include Server or Stats buttons
+                    # Even for admins, /start must not include Server, Stats, or About buttons
                     _, adm_start_kb = bot._build_start_view(DummyTelegramUser(999999, "admin", "Admin"), "mybot")
                     adm_start_labels = [btn.text for row in adm_start_kb.inline_keyboard for btn in row]
                     self.assertNotIn("📊 Admin Stats", adm_start_labels)
                     self.assertNotIn("🚀 Server", adm_start_labels)
+                    self.assertNotIn("ℹ️ About", adm_start_labels)
 
                     adm_txt, adm_kb = bot._build_admin_support_view()
                     adm_urls = [btn.url for row in adm_kb.inline_keyboard for btn in row if btn.url]
                     self.assertIn("https://buymeacoffee.com/rahilanwar", adm_txt)
                     self.assertIn("https://buymeacoffee.com/rahilanwar", adm_urls)
 
-                    # Non-admin /stats and /server must both be blocked cleanly
+                    # Non-admin /stats, /server, and /about must all be blocked cleanly
                     import asyncio
                     from unittest.mock import AsyncMock
                     non_adm_upd = MagicMock()
@@ -500,9 +504,28 @@ class TestDownloader(unittest.TestCase):
                     non_adm_upd.effective_message.reply_text.assert_called_once()
                     self.assertIn("Access Denied", non_adm_upd.effective_message.reply_text.call_args[0][0])
 
-                    _, help_kb_pub = bot._build_help_view(DummyTelegramUser(1, "u", "User"))
+                    non_adm_upd.effective_message.reply_text.reset_mock()
+                    with patch("bot.check_user_auth", new=AsyncMock(return_value=True)):
+                        asyncio.run(bot.about_command(non_adm_upd, MagicMock()))
+                    non_adm_upd.effective_message.reply_text.assert_called_once()
+                    self.assertIn("Access Denied", non_adm_upd.effective_message.reply_text.call_args[0][0])
+
+                    # Non-admin /ping must only report simple latency without internal telemetry
+                    ping_msg = MagicMock()
+                    ping_msg.edit_text = AsyncMock()
+                    non_adm_upd.effective_message.reply_text = AsyncMock(return_value=ping_msg)
+                    with patch("bot.check_user_auth", new=AsyncMock(return_value=True)):
+                        asyncio.run(bot.ping_command(non_adm_upd, MagicMock()))
+                    ping_text = ping_msg.edit_text.call_args[0][0]
+                    self.assertIn("Latency", ping_text)
+                    self.assertNotIn("Active Downloads", ping_text)
+                    self.assertNotIn("Max Single Upload", ping_text)
+
+                    help_txt_pub, help_kb_pub = bot._build_help_view(DummyTelegramUser(1, "u", "User"))
                     help_cbs = [btn.callback_data for row in help_kb_pub.inline_keyboard for btn in row if btn.callback_data]
                     self.assertNotIn("open_server", help_cbs)
+                    self.assertNotIn("open_about", help_cbs)
+                    self.assertNotIn("/about", help_txt_pub)
 
             with patch.object(config, "PROMO_CHANNELS_ENABLED", False):
                 self.assertIsNone(bot.get_media_post_keyboard())
