@@ -418,19 +418,37 @@ class TestDownloader(unittest.TestCase):
             self.assertEqual(bot.format_duration(3665), "1:01:05")
             self.assertEqual(bot.format_duration(0), "")
 
-            kb = bot.get_media_post_keyboard(vid_session_id="test1234")
-            self.assertIsNotNone(kb)
-            self.assertEqual(len(kb.inline_keyboard), 1)
-            self.assertEqual(kb.inline_keyboard[0][0].callback_data, "dl:aud:test1234")
+            with patch.object(config, "PROMO_CHANNELS_ENABLED", True), \
+                 patch.object(config, "MOD_APK_URL", "https://t.me/ModRepository"), \
+                 patch.object(config, "MOD_APK_CHANNEL", "ModRepository"), \
+                 patch.object(config, "WALLPAPER_URL", "https://t.me/WallpapersRepository"), \
+                 patch.object(config, "WALLPAPER_CHANNEL", "WallpapersRepository"):
+                kb = bot.get_media_post_keyboard(vid_session_id="test1234")
+                self.assertIsNotNone(kb)
+                self.assertEqual(len(kb.inline_keyboard), 2)
+                self.assertEqual(kb.inline_keyboard[0][0].callback_data, "dl:aud:test1234")
+                self.assertEqual(kb.inline_keyboard[1][0].url, "https://t.me/ModRepository")
+                self.assertEqual(kb.inline_keyboard[1][1].url, "https://t.me/WallpapersRepository")
 
-            kb_both = bot.get_media_post_keyboard(vid_session_id="v1", doc_session_id="d1")
-            self.assertIsNotNone(kb_both)
-            self.assertEqual(len(kb_both.inline_keyboard[0]), 2)
-            self.assertEqual(kb_both.inline_keyboard[0][1].callback_data, "dl:doc:d1")
+                kb_both = bot.get_media_post_keyboard(vid_session_id="v1", doc_session_id="d1")
+                self.assertIsNotNone(kb_both)
+                self.assertEqual(len(kb_both.inline_keyboard[0]), 2)
+                self.assertEqual(kb_both.inline_keyboard[0][1].callback_data, "dl:doc:d1")
+                self.assertEqual(len(kb_both.inline_keyboard[1]), 2)
 
-            # Test without session id (clean None, no clutter)
-            kb_no_vid = bot.get_media_post_keyboard()
-            self.assertIsNone(kb_no_vid)
+                kb_promo_only = bot.get_media_post_keyboard()
+                self.assertIsNotNone(kb_promo_only)
+                self.assertEqual(len(kb_promo_only.inline_keyboard), 1)
+                self.assertIn("Explore More", bot.get_promo_caption_footer())
+
+                ch_txt, ch_kb = bot._build_channels_view()
+                self.assertIn("@ModRepository", ch_txt)
+                self.assertIn("@WallpapersRepository", ch_txt)
+                self.assertTrue(len(ch_kb.inline_keyboard) >= 2)
+
+            with patch.object(config, "PROMO_CHANNELS_ENABLED", False):
+                self.assertIsNone(bot.get_media_post_keyboard())
+                self.assertEqual(bot.get_promo_caption_footer(), "")
         except ModuleNotFoundError as e:
             if "telegram" in str(e):
                 self.skipTest("python-telegram-bot not installed in test environment")
