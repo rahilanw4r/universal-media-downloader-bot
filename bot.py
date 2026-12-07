@@ -803,10 +803,17 @@ async def _run_execute_download(
                     else:
                         caption = f"👤 <b>{html.escape(clean_name)}</b> (<code>@{html.escape(clean_username)}</code>)"
                     caption += f"\n\n▫️ <b>Platform:</b> {html.escape(platform)}"
+                    res_w = result.get("width")
+                    res_h = result.get("height")
+                    if res_w and res_h:
+                        caption += f"\n▫️ <b>Resolution:</b> <code>{res_w}×{res_h}</code>"
                     if bio:
                         clean_bio = " ".join(bio.split())[:200] + ("..." if len(bio) > 200 else "")
                         caption += f"\n▫️ <b>Bio:</b> <i>{html.escape(clean_bio)}</i>"
-                    caption += f"\n▫️ <b>Size:</b> {filesize_mb:.2f} MB{get_promo_caption_footer()}"
+                    caption += f"\n▫️ <b>Size:</b> {filesize_mb:.2f} MB"
+                    if result.get("is_low_res") and platform.lower() == "instagram":
+                        caption += "\n\n⚠️ <i>Private or restricted account — Instagram only exposes a low-res preview without cookies.</i>"
+                    caption += get_promo_caption_footer()
 
                     pfp_buttons = []
                     action_row = []
