@@ -44,6 +44,7 @@ INVIDIOUS_API_URL = os.getenv("INVIDIOUS_API_URL", "").strip()
 # Admin contact information
 ADMIN_USERNAME = "@RahilAnw4r"
 ADMIN_LINK = "https://t.me/RahilAnw4r"
+BUYMEACOFFEE_URL = os.getenv("BUYMEACOFFEE_URL", "https://buymeacoffee.com/rahilanwar").strip()
 ADMIN_ID = os.getenv("ADMIN_ID", "").strip()
 ADMIN_USER_IDS = set()
 if ADMIN_ID:

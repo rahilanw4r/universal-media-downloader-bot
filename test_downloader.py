@@ -463,8 +463,14 @@ class TestDownloader(unittest.TestCase):
                     self.assertNotIn("https://t.me/ModRepository", start_urls)
                     self.assertNotIn("https://t.me/WallpapersRepository", start_urls)
                     self.assertIn("💬 Contact Dev", start_labels)
+                    self.assertIn("https://buymeacoffee.com/rahilanwar", start_urls)
                     self.assertNotIn("💬 Support", start_labels)
                     self.assertNotIn("📊 Stats", start_labels)
+
+                    adm_txt, adm_kb = bot._build_admin_support_view()
+                    adm_urls = [btn.url for row in adm_kb.inline_keyboard for btn in row if btn.url]
+                    self.assertIn("https://buymeacoffee.com/rahilanwar", adm_txt)
+                    self.assertIn("https://buymeacoffee.com/rahilanwar", adm_urls)
 
                     # Non-admin /stats must be blocked cleanly
                     import asyncio

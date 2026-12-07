@@ -272,20 +272,19 @@ def _build_start_view(user, bot_username: str = "") -> Tuple[str, InlineKeyboard
     keyboard = []
     if add_group_url:
         keyboard.append([InlineKeyboardButton("➕ Add to Group", url=add_group_url)])
-    keyboard.append([
-        InlineKeyboardButton("📖 Help & Guide", callback_data="open_help"),
-        InlineKeyboardButton("🚀 Server Status", callback_data="open_server"),
-    ])
+    nav_row = [
+        InlineKeyboardButton("📖 Help", callback_data="open_help"),
+        InlineKeyboardButton("🚀 Server", callback_data="open_server"),
+        InlineKeyboardButton("ℹ️ About", callback_data="open_about"),
+    ]
+    keyboard.append(nav_row)
+    contact_row = [InlineKeyboardButton("💬 Contact Dev", url=config.ADMIN_LINK)]
+    bmac_url = getattr(config, "BUYMEACOFFEE_URL", "").strip()
+    if bmac_url:
+        contact_row.append(InlineKeyboardButton("☕ Buy Me a Coffee", url=bmac_url))
+    keyboard.append(contact_row)
     if config.is_admin(user):
-        keyboard.append([
-            InlineKeyboardButton("📊 Admin Stats", callback_data="refresh_stats"),
-            InlineKeyboardButton("💬 Contact Dev", url=config.ADMIN_LINK),
-        ])
-    else:
-        keyboard.append([
-            InlineKeyboardButton("ℹ️ About", callback_data="open_about"),
-            InlineKeyboardButton("💬 Contact Dev", url=config.ADMIN_LINK),
-        ])
+        keyboard.append([InlineKeyboardButton("📊 Admin Stats", callback_data="refresh_stats")])
     return welcome_text, InlineKeyboardMarkup(keyboard)
 
 
@@ -369,16 +368,22 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 def _build_admin_support_view() -> tuple[str, InlineKeyboardMarkup]:
     """Build shared Developer Contact text and inline keyboard."""
+    bmac_url = getattr(config, "BUYMEACOFFEE_URL", "").strip()
+    coffee_line = f"\n• <b>Coffee:</b> <a href=\"{bmac_url}\">buymeacoffee.com/rahilanwar</a>" if bmac_url else ""
     admin_text = (
         "👑 <b>Developer Contact</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
         "• <b>Developer:</b> Rahil Anwar\n"
         f"• <b>Telegram:</b> <a href=\"{config.ADMIN_LINK}\">{config.ADMIN_USERNAME}</a>\n"
-        "• <b>GitHub:</b> <a href=\"https://github.com/rahilanw4r/universal-media-downloader-bot\">universal-media-downloader-bot</a>\n\n"
-        "💬 <i>Found a bug, broken link, or have feedback? Message the developer directly below!</i>"
+        "• <b>GitHub:</b> <a href=\"https://github.com/rahilanw4r/universal-media-downloader-bot\">universal-media-downloader-bot</a>"
+        f"{coffee_line}\n\n"
+        "💬 <i>Found a bug, broken link, or have feedback? Reach out below.</i>"
     )
+    top_row = [InlineKeyboardButton("💬 Message @RahilAnw4r", url=config.ADMIN_LINK)]
+    if bmac_url:
+        top_row.append(InlineKeyboardButton("☕ Buy Me a Coffee", url=bmac_url))
     keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("💬 Message @RahilAnw4r", url=config.ADMIN_LINK)],
+        top_row,
         [InlineKeyboardButton("🏠 Back to Start", callback_data="open_start")],
     ])
     return admin_text, keyboard
