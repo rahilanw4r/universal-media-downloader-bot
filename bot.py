@@ -202,12 +202,15 @@ async def require_channel_membership(update: Update, context: ContextTypes.DEFAU
     if not channel or channel.lower() in ("none", "off", "false", "disable", "disabled"):
         return True
 
-    clean_channel = channel.lstrip("@")
-    channel_url = f"https://t.me/{clean_channel}"
+    channel_url = config.get_force_sub_url() or f"https://t.me/{channel.lstrip('@')}"
+    community_label = html.escape(getattr(config, "FORCE_SUB_LABEL", "Community") or "Community")
 
     try:
         member = await context.bot.get_chat_member(chat_id=channel, user_id=user.id)
-        if member.status in ("member", "administrator", "creator"):
+        status = getattr(member, "status", "")
+        if status in ("member", "administrator", "creator") or (
+            status == "restricted" and getattr(member, "is_member", False)
+        ):
             return True
     except Exception as e:
         # If bot is not in the channel or lacks permissions, fail open gracefully
@@ -215,13 +218,13 @@ async def require_channel_membership(update: Update, context: ContextTypes.DEFAU
         return True
 
     message = (
-        f"🔒 <b>Join our updates channel to use this bot!</b>\n\n"
-        f"1. Tap <b>Join Channel</b> below to join {html.escape(channel)}.\n"
-        f"2. Return here and tap <b>I've Joined</b> to continue."
+        f"🔒 <b>Join our {community_label} to use this bot!</b>\n\n"
+        f"1. Tap <b>🚀 Join {community_label}</b> below to join.\n"
+        f"2. Return here and tap <b>✅ I've Joined — Verify</b> to continue."
     )
     keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("📢 Join Channel", url=channel_url)],
-        [InlineKeyboardButton("✅ I've Joined", callback_data="check_membership")],
+        [InlineKeyboardButton(f"🚀 Join {community_label}", url=channel_url)],
+        [InlineKeyboardButton("✅ I've Joined — Verify", callback_data="check_membership")],
     ])
     if update.message:
         await update.message.reply_text(message, reply_markup=keyboard, parse_mode=ParseMode.HTML)
@@ -259,8 +262,8 @@ def _build_start_view(user, bot_username: str = "") -> Tuple[str, InlineKeyboard
 
     welcome_text = (
         f"👋 <b>Hi, {first_name}!</b>\n\n"
-        "Send any link from <b>YouTube, Instagram, TikTok, X, Reddit, Threads, Pinterest, TeraBox, DiskWala</b> "
-        "or <b>GitHub</b> to download in full original quality.\n\n"
+        "Send any link from <b>YouTube, Instagram, TikTok, X, Reddit, Threads, Pinterest, TeraBox</b> "
+        "or <b>DiskWala</b> to download in full original quality.\n\n"
         "⚡ <b>Quick Commands</b>\n"
         "• <code>/dl [720|1080] &lt;link&gt;</code> — Download via command or resolution\n"
         "• <code>/mp3 &lt;link&gt;</code> — Extract 192k MP3 audio\n"
@@ -1468,10 +1471,16 @@ async def _run_execute_download(
                         "or configure <code>YOUTUBE_PROXY</code> / <code>COBALT_API_URL</code> in environment variables."
                     )
                 elif platform != "Reddit" and any(x in raw_err.lower() for x in ("login required", "sign in", "bot detection", "confirm you're not a bot", "ndus", "appicrypt", "terabox links require", "diskwala links are protected")):
-                    help_note = (
-                        "\n\n💡 <b>Configuration / Auth Notice:</b> This platform requires a valid session or API key. "
-                        "Admin can upload an updated <code>cookies.txt</code> using <code>/cookies</code> or configure credentials in <code>.env</code>."
-                    )
+                    if config.is_admin(update.effective_user):
+                        help_note = (
+                            "\n\n💡 <b>Admin Config / Auth Notice:</b> This platform requires a valid session or resolver API key. "
+                            "Upload an updated <code>cookies.txt</code> using <code>/cookies</code> or configure credentials in <code>.env</code>."
+                        )
+                    else:
+                        help_note = (
+                            "\n\n🔒 <i>This file or platform link is currently protected upstream. "
+                            "Please verify the link is public or try again shortly.</i>"
+                        )
                 elif any(x in raw_err.lower() for x in ("too large", "limit", "exceeds")):
                     active_max = config.get_max_upload_mb()
                     help_note = (
@@ -1797,12 +1806,29 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
 
     # Handle membership verification before the normal auth gate.
     if data == "check_membership":
-        if await require_channel_membership(update, context):
-            await query.answer("✅ Membership verified! Welcome aboard.", show_alert=True)
+        channel = config.FORCE_SUB_CHANNEL
+        community_label = getattr(config, "FORCE_SUB_LABEL", "Community") or "Community"
+        is_member = True
+        if channel and channel.lower() not in ("none", "off", "false", "disable", "disabled") and not config.is_admin(user):
+            try:
+                member = await context.bot.get_chat_member(chat_id=channel, user_id=user.id)
+                status = getattr(member, "status", "")
+                is_member = status in ("member", "administrator", "creator") or (
+                    status == "restricted" and getattr(member, "is_member", False)
+                )
+            except Exception as e:
+                logger.warning(f"Could not verify membership in {channel} on callback: {e}. Failing open.")
+                is_member = True
+
+        if is_member:
+            await query.answer(f"✅ Verified! Welcome to the {community_label}.", show_alert=True)
+            try:
+                await query.message.delete()
+            except Exception:
+                pass
             await start_command(update, context)
         else:
-            channel_name = config.FORCE_SUB_CHANNEL or "@Bootscreen"
-            await query.answer(f"Please join {channel_name} first, then tap again!", show_alert=True)
+            await query.answer(f"⚠️ Please join our {community_label} first, then tap Verify!", show_alert=True)
         return
 
     if not await check_user_auth(update, context):

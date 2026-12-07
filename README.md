@@ -174,7 +174,7 @@ All settings are configured via environment variables or `.env`:
 | `AUTO_SPLIT_OVERSIZED_VIDEOS` | `true` | Auto-split oversized videos, audio tracks, and documents into sequential parts |
 | `ENABLE_VIDEO_COMPRESSION` | `false` | Optional lossy re-encode instead of lossless splitting |
 | `MAX_CONCURRENT_DOWNLOADS` | `5` | Parallel download semaphore limit per bot process |
-| `FORCE_SUB_CHANNEL` | `@Bootscreen` | Required channel username before use (leave empty or `none` to disable) |
+| `FORCE_SUB_CHANNEL` | `@BootScreenCommunity` | Required Community channel username before use (leave empty or `none` to disable) |
 | `ALLOWED_TELEGRAM_USER_IDS` | *Empty* | Comma-separated allowlist of Telegram user IDs (empty = public bot) |
 | `ADMIN_ID` | *Empty* | Comma-separated admin user IDs for `/stats`, `/cookies`, `/clean`, `/broadcast` |
 | `COOKIES_CONTENT` | *Empty* | Netscape format or Base64 cookies string (or upload in chat via `/cookies`) |

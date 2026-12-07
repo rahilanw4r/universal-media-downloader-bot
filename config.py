@@ -107,7 +107,17 @@ AUTO_SPLIT_OVERSIZED_VIDEOS = os.getenv("AUTO_SPLIT_OVERSIZED_VIDEOS", "true").l
 ENABLE_VIDEO_COMPRESSION = os.getenv("ENABLE_VIDEO_COMPRESSION", "false").lower() in ("1", "true", "yes")
 
 # Forced channel membership (set to empty or "none" to disable)
-FORCE_SUB_CHANNEL = os.getenv("FORCE_SUB_CHANNEL", "@Bootscreen").strip()
+FORCE_SUB_CHANNEL = os.getenv("FORCE_SUB_CHANNEL", "@BootScreenCommunity").strip()
+FORCE_SUB_LABEL = os.getenv("FORCE_SUB_LABEL", "Community").strip() or "Community"
+
+def get_force_sub_url() -> str:
+    """Return canonical https://t.me/<handle> invite URL for FORCE_SUB_CHANNEL."""
+    ch = (FORCE_SUB_CHANNEL or "").strip()
+    if not ch or ch.lower() in ("none", "off", "false", "disable", "disabled"):
+        return ""
+    if ch.startswith(("http://", "https://")):
+        return ch
+    return f"https://t.me/{ch.lstrip('@')}"
 
 # Promotional buttons attached to media responses (Mod APKs + 4K Wallpapers)
 PROMO_CHANNELS_ENABLED = os.getenv("PROMO_CHANNELS_ENABLED", "true").lower() in ("1", "true", "yes")

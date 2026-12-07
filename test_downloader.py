@@ -292,7 +292,71 @@ class TestDownloader(unittest.TestCase):
 
     def test_force_sub_channel_config(self):
         self.assertTrue(hasattr(config, "FORCE_SUB_CHANNEL"))
-        self.assertEqual(config.FORCE_SUB_CHANNEL, "@Bootscreen")
+        self.assertEqual(config.FORCE_SUB_CHANNEL, "@BootScreenCommunity")
+        self.assertEqual(config.FORCE_SUB_LABEL, "Community")
+        self.assertEqual(config.get_force_sub_url(), "https://t.me/BootScreenCommunity")
+
+    def test_community_force_sub_gate_and_verification(self):
+        try:
+            import asyncio
+            from unittest.mock import AsyncMock
+            import bot
+        except ModuleNotFoundError as e:
+            if "telegram" in str(e):
+                self.skipTest("python-telegram-bot not installed in test environment")
+            raise
+
+        with patch.object(config, "ADMIN_USER_IDS", {999999}), \
+             patch.object(config, "FORCE_SUB_CHANNEL", "@BootScreenCommunity"), \
+             patch.object(config, "FORCE_SUB_LABEL", "Community"):
+            regular_user = DummyTelegramUser(4242, "newuser", "Alex")
+            upd = MagicMock()
+            upd.effective_user = regular_user
+            upd.effective_chat = MagicMock(type="private", id=4242)
+            upd.message = MagicMock()
+            upd.message.reply_text = AsyncMock()
+            upd.callback_query = None
+
+            ctx = MagicMock()
+            ctx.bot = MagicMock()
+            ctx.bot.get_chat_member = AsyncMock(return_value=MagicMock(status="left", is_member=False))
+
+            # Non-member must be blocked and see Community button linking to BootScreenCommunity without BootScreen text
+            allowed = asyncio.run(bot.require_channel_membership(upd, ctx))
+            self.assertFalse(allowed)
+            upd.message.reply_text.assert_called_once()
+            gate_text = upd.message.reply_text.call_args[0][0]
+            gate_kb = upd.message.reply_text.call_args[1]["reply_markup"]
+            self.assertIn("Community", gate_text)
+            self.assertNotIn("bootscreen", gate_text.lower())
+            btn_urls = [b.url for row in gate_kb.inline_keyboard for b in row if b.url]
+            btn_texts = [b.text for row in gate_kb.inline_keyboard for b in row]
+            self.assertIn("https://t.me/BootScreenCommunity", btn_urls)
+            self.assertTrue(any("Community" in t and "bootscreen" not in t.lower() for t in btn_texts))
+
+            # Callback still fails while status="left", then succeeds after joining
+            cb_upd = MagicMock()
+            cb_upd.effective_user = regular_user
+            cb_upd.effective_chat = MagicMock(type="private", id=4242)
+            cb_upd.effective_message = MagicMock()
+            cb_upd.effective_message.reply_text = AsyncMock()
+            cb_upd.callback_query = MagicMock()
+            cb_upd.callback_query.data = "check_membership"
+            cb_upd.callback_query.answer = AsyncMock()
+            cb_upd.callback_query.message = MagicMock()
+            cb_upd.callback_query.message.delete = AsyncMock()
+
+            asyncio.run(bot.button_callback_handler(cb_upd, ctx))
+            cb_upd.callback_query.answer.assert_called_once()
+            self.assertIn("Community", cb_upd.callback_query.answer.call_args[0][0])
+
+            # Now simulate user joined!
+            ctx.bot.get_chat_member = AsyncMock(return_value=MagicMock(status="member", is_member=True))
+            cb_upd.callback_query.answer.reset_mock()
+            with patch("bot.start_command", new=AsyncMock()) as mock_start:
+                asyncio.run(bot.button_callback_handler(cb_upd, ctx))
+                self.assertIn("Verified", cb_upd.callback_query.answer.call_args[0][0])
+                mock_start.assert_called_once()
 
     def test_bot_command_handlers(self):
         try:
@@ -308,6 +372,9 @@ class TestDownloader(unittest.TestCase):
             dummy_user = DummyTelegramUser(12345, "tester", "Tom & <Jerry>")
             start_txt, start_kb = bot._build_start_view(dummy_user, "my_test_bot")
             self.assertIn("Tom &amp; &lt;Jerry&gt;", start_txt)
+            self.assertNotIn("GitHub", start_txt)
+            self.assertIn("TeraBox", start_txt)
+            self.assertIn("DiskWala", start_txt)
             self.assertIn("/dl", start_txt)
             self.assertTrue(len(start_kb.inline_keyboard) >= 2)
 
@@ -1508,6 +1575,217 @@ class TestDownloader(unittest.TestCase):
                 inv_dl_hdrs = [h for u, h in seen_headers if "inv.example/videoplayback" in u]
                 self.assertTrue(inv_dl_hdrs)
                 self.assertEqual(inv_dl_hdrs[0].get("Referer"), "https://inv.example/")
+
+    def test_terabox_cookieless_hls_and_worker_mock(self):
+        """Verify cookie-less TeraBox HLS segment discovery + TS remux and worker document fallback."""
+        import subprocess
+        from downloader import FFMPEG_EXE
+
+        with tempfile.TemporaryDirectory() as td:
+            d = MediaDownloader(download_dir=Path(td))
+            seg_ts_path = Path(td) / "real_seg.ts"
+            mp4_src_path = Path(td) / "real_src.mp4"
+            subprocess.run(
+                [FFMPEG_EXE, "-y", "-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.5", "-f", "mpegts", str(seg_ts_path)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=True,
+            )
+            fake_ts = seg_ts_path.read_bytes()
+            subprocess.run(
+                [FFMPEG_EXE, "-y", "-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.5", str(mp4_src_path)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=True,
+            )
+
+            # 1. Cookie-less HLS pipeline test (direct dlink missing -> /api/shorturlinfo -> /share/streaming -> TS segments)
+            fake_sess = MagicMock()
+
+            def fake_sess_get(url, **kwargs):
+                resp = MagicMock()
+                resp.url = url
+                if "/wap/share/filelist" in url:
+                    resp.status_code = 200
+                    resp.text = 'fn%28%22AABBCCDD1122%22%29&dp-logid=1234567890'
+                    return resp
+                if "/api/shorturlinfo" in url:
+                    resp.status_code = 200
+                    resp.json.return_value = {
+                        "errno": 0,
+                        "shareid": 998877,
+                        "uk": 11223344,
+                        "sign": "deadbeef",
+                        "timestamp": 1796680000,
+                        "list": [{
+                            "fs_id": "556677",
+                            "isdir": "0",
+                            "category": "1",
+                            "dlink": "",
+                            "server_filename": "demo_clip.mp4",
+                            "size": "12345",
+                            "thumbs": {"url3": "https://img.example/t.jpg"},
+                        }],
+                    }
+                    return resp
+                if "/share/list" in url or "/share/download" in url:
+                    resp.status_code = 200
+                    resp.json.return_value = {"errno": 460020, "errmsg": "need verify"}
+                    return resp
+                if "/share/streaming" in url:
+                    resp.status_code = 200
+                    if "M3U8_AUTO_480" in url:
+                        resp.text = (
+                            "#EXTM3U\n#EXT-X-TARGETDURATION:15\n#EXTINF:10,\n"
+                            "https://v4.cdn.example/video/hash_0_ts/abc?ts_size=1024&range=0-511&len=512\n"
+                        )
+                    else:
+                        resp.text = '{"errno":130}'
+                    return resp
+                if "v4.cdn.example" in url:
+                    resp.status_code = 200
+                    resp.content = fake_ts
+                    return resp
+                resp.status_code = 404
+                resp.text = ""
+                resp.json.return_value = {}
+                return resp
+
+            fake_sess.get.side_effect = fake_sess_get
+            fake_sess.head.return_value = MagicMock(status_code=200, url="https://1024terabox.com/s/1testHLS")
+
+            with patch.object(MediaDownloader, "_create_cloud_session", return_value=fake_sess), \
+                 patch.object(MediaDownloader, "_load_terabox_ndus", return_value=""), \
+                 patch.object(MediaDownloader, "_get_file_duration", return_value=5), \
+                 patch.object(MediaDownloader, "_extract_video_thumbnail", return_value=None):
+                res = d._download_terabox("https://1024terabox.com/s/1testHLS", Path(td))
+                self.assertEqual(res["type"], "video")
+                self.assertEqual(res["uploader"], "TeraBox")
+                self.assertTrue(Path(res["file_path"]).exists())
+
+            # 2. Worker gateway returning a non-video .zip archive classifies accurately as "document"
+            fake_sess2 = MagicMock()
+            fake_sess2.head.return_value = MagicMock(status_code=200, url="https://terabox.com/s/1docTest")
+
+            def worker_get(url, **kwargs):
+                resp = MagicMock()
+                resp.url = url
+                if "tbx.example/api/browse" in url:
+                    resp.status_code = 200
+                    resp.json.return_value = {
+                        "ok": True,
+                        "dirs": [],
+                        "files": [{"fs_id": "901", "server_filename": "bundle.zip", "size": 512}],
+                    }
+                    return resp
+                resp.status_code = 404
+                resp.text = ""
+                resp.json.return_value = {}
+                return resp
+
+            def worker_post(url, **kwargs):
+                resp = MagicMock()
+                resp.status_code = 200
+                resp.json.return_value = {"url": "https://cdn.example/bundle.zip", "filename": "bundle.zip"}
+                return resp
+
+            fake_sess2.get.side_effect = worker_get
+            fake_sess2.post.side_effect = worker_post
+
+            dl_resp = MagicMock()
+            dl_resp.status_code = 200
+            dl_resp.headers = {"content-type": "application/zip", "content-length": "4"}
+            dl_resp.iter_content.return_value = [b"PK\x03\x04"]
+            dl_resp.__enter__ = lambda s: s
+            dl_resp.__exit__ = lambda s, *a: None
+
+            with patch.object(MediaDownloader, "_create_cloud_session", return_value=fake_sess2), \
+                 patch.object(MediaDownloader, "_load_terabox_ndus", return_value=""), \
+                 patch.object(MediaDownloader, "_get_terabox_worker_config", return_value={"base": "https://tbx.example", "key": "k", "workers": [], "wkey": ""}), \
+                 patch("downloader.requests.get", return_value=dl_resp):
+                doc_res = d._download_terabox("https://terabox.com/s/1docTest", Path(td))
+                self.assertEqual(doc_res["type"], "document")
+                self.assertEqual(doc_res["title"], "bundle.zip")
+
+    def test_diskwala_smart_resolver_and_meta_mock(self):
+        """Verify DiskWala temp_info dead-link check, custom fileInfo schema, and relative /api/stream normalization."""
+        import subprocess
+        from downloader import FFMPEG_EXE
+
+        with tempfile.TemporaryDirectory() as td:
+            d = MediaDownloader(download_dir=Path(td))
+            mp4_src = Path(td) / "dw_src.mp4"
+            subprocess.run(
+                [FFMPEG_EXE, "-y", "-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.5", str(mp4_src)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=True,
+            )
+            fake_mp4 = mp4_src.read_bytes()
+
+            # 1. Dead link reported by udapi.diskwala.com fails immediately without hitting third-party proxies
+            with patch.object(MediaDownloader, "_extract_diskwala_meta", return_value=(None, True)):
+                with self.assertRaises(DownloaderError) as ctx_err:
+                    d._download_diskwala("https://www.diskwala.com/app/6aaf568817fa9fcfda4c128a", Path(td))
+                self.assertIn("removed", str(ctx_err.exception).lower())
+
+            # 2. Public gateway returning relative "/api/stream?sid=abc" is normalized with origin + download=1
+            fake_sess = MagicMock()
+
+            def gw_get(url, **kwargs):
+                resp = MagicMock()
+                if "thediskwala.com/api/diskwala-free" in url:
+                    resp.status_code = 200
+                    resp.json.return_value = {"success": True, "url": "/api/stream?sid=abc123", "title": "Sample Clip"}
+                else:
+                    resp.status_code = 404
+                    resp.json.return_value = {}
+                return resp
+
+            fake_sess.get.side_effect = gw_get
+            seen_dl_urls = []
+
+            def fake_stream(url, headers=None, stream=False, timeout=0):
+                seen_dl_urls.append(url)
+                r = MagicMock()
+                r.status_code = 200
+                r.headers = {"content-type": "video/mp4", "content-length": str(len(fake_mp4))}
+                r.iter_content.return_value = [fake_mp4]
+                r.__enter__ = lambda s: s
+                r.__exit__ = lambda s, *a: None
+                return r
+
+            with patch.object(MediaDownloader, "_create_cloud_session", return_value=fake_sess), \
+                 patch.object(MediaDownloader, "_extract_diskwala_meta", return_value=({"name": "Original Clip", "size": len(fake_mp4), "extension": "mp4", "thumb": None}, False)), \
+                 patch.object(config, "DISKWALA_API_URL", ""), \
+                 patch("downloader.requests.get", side_effect=fake_stream):
+                res = d._download_diskwala("https://www.diskwala.com/app/6aaf568817fa9fcfda4c128a", Path(td))
+                self.assertEqual(res["type"], "video")
+                self.assertEqual(seen_dl_urls[0], "https://thediskwala.com/api/stream?sid=abc123&download=1")
+                self.assertTrue(Path(res["file_path"]).exists())
+
+            # 3. Custom proxy returning nested fileInfo.url schema works cleanly
+            fake_sess_custom = MagicMock()
+            fake_sess_custom.post.return_value = MagicMock(
+                status_code=200,
+                json=lambda: {
+                    "time_taken_in_sec": "4",
+                    "fileInfo": {
+                        "name": "CustomVideo.mkv",
+                        "size": len(fake_mp4),
+                        "extension": "mkv",
+                        "url": "https://s3.cdn.example/CustomVideo.mkv",
+                    },
+                },
+            )
+            with patch.object(MediaDownloader, "_create_cloud_session", return_value=fake_sess_custom), \
+                 patch.object(MediaDownloader, "_extract_diskwala_meta", return_value=(None, False)), \
+                 patch.object(config, "DISKWALA_API_URL", "https://proxy.example/diskwala"), \
+                 patch.object(config, "DISKWALA_API_KEY", "secret-key"), \
+                 patch("downloader.requests.get", side_effect=fake_stream):
+                res2 = d._download_diskwala("https://www.diskwala.com/app/6aaf568817fa9fcfda4c128a", Path(td))
+                self.assertEqual(res2["title"], "CustomVideo.mkv")
+                self.assertEqual(seen_dl_urls[-1], "https://s3.cdn.example/CustomVideo.mkv")
 
 
 if __name__ == "__main__":
