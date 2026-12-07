@@ -576,6 +576,16 @@ class TestDownloader(unittest.TestCase):
                 self.assertGreaterEqual(im.width, 1080)
                 self.assertGreaterEqual(im.height, 1080)
 
+            # Native 1080x1080 JPEG must stay byte-identical (no destructive re-encode)
+            hd_path = Path(td) / "native_hd.jpg"
+            Image.new("RGB", (1080, 1080), (40, 120, 200)).save(hd_path, "JPEG", quality=98)
+            orig_bytes = hd_path.read_bytes()
+            from downloader import sanitize_image_file
+            sanitized_hd = sanitize_image_file(hd_path)
+            self.assertEqual(sanitized_hd.read_bytes(), orig_bytes)
+            enhanced_hd = enhance_profile_avatar(sanitized_hd, min_dimension=1080)
+            self.assertEqual(enhanced_hd.read_bytes(), orig_bytes)
+
     def test_reddit_helpers(self):
         self.assertTrue(is_reddit_url("https://www.reddit.com/r/funny/comments/12345/title/"))
         self.assertTrue(is_reddit_url("https://reddit.com/r/videos/comments/abc/"))

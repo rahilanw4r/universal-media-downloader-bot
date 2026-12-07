@@ -938,6 +938,7 @@ def sanitize_image_file(image_path: Path) -> Optional[Path]:
         if not Image:
             return image_path
         with Image.open(image_path) as img:
+            img.load()
             w, h = img.size
             if w <= 10 or h <= 10:
                 try:
@@ -952,11 +953,13 @@ def sanitize_image_file(image_path: Path) -> Optional[Path]:
                 except Exception:
                     pass
                 return None
+            if img.format == "JPEG" and img.mode == "RGB" and image_path.suffix.lower() in (".jpg", ".jpeg"):
+                return image_path
             if img.mode != "RGB":
                 img = img.convert("RGB")
             target_path = image_path.with_suffix(".jpg")
             clean_path = image_path.with_suffix(".clean.jpg")
-            img.save(clean_path, "JPEG", quality=92, optimize=True)
+            img.save(clean_path, "JPEG", quality=95, subsampling=0, optimize=True)
             if target_path != image_path and image_path.exists():
                 image_path.unlink(missing_ok=True)
             clean_path.replace(target_path)
@@ -983,9 +986,12 @@ def enhance_profile_avatar(image_path: Path, min_dimension: int = 1080) -> Path:
         return image_path
     try:
         with Image.open(image_path) as img:
+            img.load()
+            w, h = img.size
+            if min(w, h) >= min_dimension and img.format == "JPEG" and img.mode == "RGB" and image_path.suffix.lower() in (".jpg", ".jpeg"):
+                return image_path
             if img.mode != "RGB":
                 img = img.convert("RGB")
-            w, h = img.size
             if min(w, h) < min_dimension:
                 ratio = min_dimension / float(min(w, h))
                 new_w = int(round(w * ratio))
@@ -4118,9 +4124,21 @@ class MediaDownloader:
         }
 
         avatar_url: Optional[str] = None
+        avatar_candidates: List[Tuple[str, Optional[str]]] = []
         name: str = username
         bio: str = ""
         plat_lower = platform.lower()
+
+        def _add_candidate(cand_url: Optional[str], referer: Optional[str] = None) -> None:
+            if not cand_url:
+                return
+            u_clean = html.unescape(cand_url.strip())
+            if u_clean.startswith("//"):
+                u_clean = "https:" + u_clean
+            if not u_clean.startswith("http"):
+                return
+            if all(u_clean != existing_u for existing_u, _ in avatar_candidates):
+                avatar_candidates.append((u_clean, referer))
 
         # 1. GitHub
         if "github" in plat_lower or plat_lower == "gh":
@@ -4195,66 +4213,36 @@ class MediaDownloader:
             client = cffi_requests if cffi_requests else requests
             kwargs = {"impersonate": "chrome124"} if cffi_requests else {}
 
-            # Strategy A0: SaveInsta native 1080p Instagram CDN profile avatar
-            if not avatar_url and requests:
-                try:
-                    s_headers = {
-                        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
-                        "Referer": "https://saveinsta.to/en/profile",
-                    }
-                    h_page = requests.get("https://saveinsta.to/en/profile", headers=s_headers, timeout=8).text
-                    k_exp_m = re.search(r'k_exp\s*=\s*["\']([^"\']+)["\']', h_page)
-                    k_token_m = re.search(r'k_token\s*=\s*["\']([^"\']+)["\']', h_page)
-                    if k_exp_m and k_token_m:
-                        k_exp = k_exp_m.group(1)
-                        k_token = k_token_m.group(1)
-                        target_p_url = f"https://www.instagram.com/{username}/"
-                        v_res = requests.post(
-                            "https://saveinsta.to/api/userverify",
-                            data={"url": target_p_url},
-                            headers={**s_headers, "X-Requested-With": "XMLHttpRequest", "Origin": "https://saveinsta.to"},
-                            timeout=8,
-                        ).json()
-                        cftoken = v_res.get("token")
-                        if cftoken:
-                            s_data = {
-                                "q": target_p_url,
-                                "t": "profile",
-                                "lang": "en",
-                                "v": "v2",
-                                "k_exp": k_exp,
-                                "k_token": k_token,
-                                "cftoken": cftoken,
-                            }
-                            s_res = requests.post(
-                                "https://saveinsta.to/api/ajaxSearch",
-                                data=s_data,
-                                headers={**s_headers, "X-Requested-With": "XMLHttpRequest", "Origin": "https://saveinsta.to"},
-                                timeout=12,
-                            ).json()
-                            d_html = s_res.get("data", "")
-                            first_img = re.search(r'<img[^>]+src=["\'](https://i\.snapcdn\.app/photo\?token=[^"\']+)["\']', d_html)
-                            if first_img:
-                                token_val = urllib.parse.parse_qs(urllib.parse.urlparse(first_img.group(1)).query).get("token", [""])[0]
-                                if token_val:
-                                    payload_part = token_val.split(".")[1]
-                                    padded = payload_part + "=" * (-len(payload_part) % 4)
-                                    decoded_data = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
-                                    direct_av = decoded_data.get("url")
-                                    if direct_av and ("fbcdn.net" in direct_av or "cdninstagram.com" in direct_av):
-                                        avatar_url = direct_av
-                                        logger.info(f"Retrieved official 1080p Instagram CDN avatar for @{username} via SaveInsta")
-                except Exception as se:
-                    logger.debug("SaveInsta profile avatar fetch error: %s", se)
+            def _get_ig_cookie_header() -> str:
+                parts: List[str] = []
+                sess_id = os.getenv("INSTAGRAM_SESSION_ID", "").strip()
+                if sess_id:
+                    parts.append(f"sessionid={sess_id}")
+                raw_env_cookies = os.getenv("INSTAGRAM_COOKIES", "").strip()
+                if raw_env_cookies:
+                    parts.append(raw_env_cookies.rstrip(";"))
+                cookie_file = getattr(config, "COOKIES_FILE", None)
+                if cookie_file and Path(cookie_file).exists():
+                    try:
+                        for line in Path(cookie_file).read_text(encoding="utf-8", errors="ignore").splitlines():
+                            s = line.strip()
+                            if not s or s.startswith("#"):
+                                continue
+                            cols = s.split("\t")
+                            if len(cols) == 7 and "instagram.com" in cols[0].lower():
+                                parts.append(f"{cols[5]}={cols[6]}")
+                    except Exception:
+                        pass
+                return "; ".join(p for p in parts if p)
 
-            # Strategy A: Session-authenticated web profile info API
-            ig_sess_id = os.getenv("INSTAGRAM_SESSION_ID", "").strip()
-            if client and (ig_sess_id or os.getenv("INSTAGRAM_COOKIES", "").strip()):
+            # Strategy A: Cookie-authenticated web profile info + instaloader (works even on private accounts followed)
+            ig_cookie_hdr = _get_ig_cookie_header()
+            if client and ig_cookie_hdr:
                 try:
                     ig_headers = dict(headers)
                     ig_headers["X-IG-App-ID"] = "936619743392459"
-                    if ig_sess_id:
-                        ig_headers["Cookie"] = f"sessionid={ig_sess_id}; "
+                    ig_headers["Cookie"] = ig_cookie_hdr
+                    ig_headers["Referer"] = f"https://www.instagram.com/{username}/"
                     r = client.get(
                         f"https://www.instagram.com/api/v1/users/web_profile_info/?username={username}",
                         headers=ig_headers,
@@ -4263,69 +4251,153 @@ class MediaDownloader:
                     )
                     if r.status_code == 200:
                         u_data = r.json().get("data", {}).get("user", {})
-                        avatar_url = u_data.get("profile_pic_url_hd") or u_data.get("profile_pic_url")
+                        hd_pic = u_data.get("profile_pic_url_hd") or u_data.get("profile_pic_url")
+                        if hd_pic:
+                            _add_candidate(hd_pic)
+                            avatar_url = hd_pic
                         name = u_data.get("full_name") or username
                         bio = u_data.get("biography") or ""
                 except Exception as e:
                     logger.debug("Instagram auth web profile info error: %s", e)
 
-            # Strategy B: High-definition mirrors (Dumpor / Greatfon) for authentic 1080x1080 original DP
-            if not avatar_url and requests:
+            # Strategy A0: SaveInsta & Snapinsta via Chrome TLS impersonation (returns uncropped 1080x1080 CDN URLs)
+            if not avatar_candidates and client:
+                for site_base, path_suffix in (
+                    ("https://saveinsta.to", "/en/profile"),
+                    ("https://snapinsta.to", "/en"),
+                ):
+                    try:
+                        s_headers = {
+                            "User-Agent": headers["User-Agent"],
+                            "Referer": site_base + path_suffix,
+                        }
+                        h_resp = client.get(site_base + path_suffix, headers=s_headers, timeout=10, **kwargs)
+                        h_page = getattr(h_resp, "text", "") or ""
+                        k_exp_m = re.search(r'k_exp\s*=\s*["\']([^"\']+)["\']', h_page)
+                        k_token_m = re.search(r'k_token\s*=\s*["\']([^"\']+)["\']', h_page)
+                        if not (k_exp_m and k_token_m):
+                            continue
+                        target_p_url = f"https://www.instagram.com/{username}/"
+                        ajax_headers = {**s_headers, "X-Requested-With": "XMLHttpRequest", "Origin": site_base}
+                        v_res = client.post(
+                            f"{site_base}/api/userverify",
+                            data={"url": target_p_url},
+                            headers=ajax_headers,
+                            timeout=10,
+                            **kwargs,
+                        ).json()
+                        cftoken = v_res.get("token")
+                        if not cftoken:
+                            continue
+                        s_res = client.post(
+                            f"{site_base}/api/ajaxSearch",
+                            data={
+                                "q": target_p_url,
+                                "t": "profile",
+                                "lang": "en",
+                                "v": "v2",
+                                "k_exp": k_exp_m.group(1),
+                                "k_token": k_token_m.group(1),
+                                "cftoken": cftoken,
+                            },
+                            headers=ajax_headers,
+                            timeout=14,
+                            **kwargs,
+                        ).json()
+                        d_html = s_res.get("data", "") or ""
+                        if not d_html:
+                            continue
+                        snap_links = re.findall(
+                            r'https://(?:i|dl)\.snapcdn\.app/(?:photo|saveinsta)\?token=[^"\'\s<>]+',
+                            d_html,
+                        )
+                        hd_urls: List[str] = []
+                        proxy_urls: List[str] = []
+                        thumb_urls: List[str] = []
+                        for s_link in snap_links:
+                            s_link_clean = html.unescape(s_link)
+                            tok = urllib.parse.parse_qs(urllib.parse.urlparse(s_link_clean).query).get("token", [""])[0]
+                            if not tok or "." not in tok:
+                                continue
+                            try:
+                                payload_part = tok.split(".")[1]
+                                padded = payload_part + "=" * (-len(payload_part) % 4)
+                                decoded_data = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+                                direct_av = decoded_data.get("url") or ""
+                            except Exception:
+                                continue
+                            if not direct_av or ("fbcdn.net" not in direct_av and "cdninstagram.com" not in direct_av):
+                                continue
+                            # Avatar assets use t51.*-19 path; prefer full-size (no s150x150 / s320x320)
+                            is_avatar_asset = "-19/" in direct_av or not hd_urls
+                            is_small = any(sz in direct_av for sz in ("s150x150", "s320x320", "p150x150", "p320x320"))
+                            if is_avatar_asset and not is_small:
+                                hd_urls.append(direct_av)
+                                proxy_urls.append(s_link_clean)
+                            elif is_small:
+                                thumb_urls.append(direct_av)
+                        for u_cand in hd_urls + proxy_urls + thumb_urls:
+                            _add_candidate(u_cand, referer=site_base + "/")
+                        if avatar_candidates:
+                            avatar_url = avatar_candidates[0][0]
+                            logger.info("Retrieved HD Instagram avatar for @%s via %s", username, site_base)
+                            break
+                    except Exception as se:
+                        logger.debug("%s profile avatar fetch error: %s", site_base, se)
+
+            # Strategy B: High-definition mirrors (Dumpor / Greatfon via Chrome TLS impersonation + Referer)
+            if client:
                 for mirror_base in ("https://dumpor.io/v/", "https://greatfon.com/v/"):
                     try:
-                        m_req = requests.get(f"{mirror_base}{username}", headers=headers, timeout=8)
+                        m_req = client.get(f"{mirror_base}{username}", headers=headers, timeout=10, **kwargs)
                         if m_req.status_code == 200 and m_req.text:
-                            m_match = re.search(
-                                r'<img[^>]+src=["\']([^"\']+)["\'][^>]+alt=["\'][^"\']*avatar[^"\']*["\']',
-                                m_req.text,
-                                re.IGNORECASE,
+                            m_match = (
+                                re.search(r'<img[^>]+src=["\']([^"\']+)["\'][^>]+alt=["\'][^"\']*avatar[^"\']*["\']', m_req.text, re.IGNORECASE)
+                                or re.search(r'<img[^>]+alt=["\'][^"\']*avatar[^"\']*["\'][^>]+src=["\']([^"\']+)["\']', m_req.text, re.IGNORECASE)
                             )
-                            if not m_match:
-                                m_match = re.search(
-                                    r'<img[^>]+alt=["\'][^"\']*avatar[^"\']*["\'][^>]+src=["\']([^"\']+)["\']',
-                                    m_req.text,
-                                    re.IGNORECASE,
-                                )
                             if m_match:
                                 m_url = m_match.group(1).strip()
-                                if m_url.startswith("//"):
-                                    m_url = "https:" + m_url
-                                if m_url.startswith("http"):
+                                _add_candidate(m_url, referer=mirror_base)
+                                if not avatar_url:
                                     avatar_url = m_url
-                                    logger.info(f"Retrieved 1080p HD avatar for @{username} via mirror {mirror_base}")
-                                    if BeautifulSoup:
-                                        m_soup = BeautifulSoup(m_req.text, "html.parser")
-                                        h1 = m_soup.find("h1")
-                                        if h1 and h1.text:
-                                            name = h1.text.strip()
-                                        m_desc = m_soup.find("meta", attrs={"name": "description"}) or m_soup.find("meta", property="og:description")
-                                        if m_desc and m_desc.get("content"):
-                                            bio = m_desc.get("content").strip()
-                                    break
+                                    logger.info("Retrieved HD avatar for @%s via mirror %s", username, mirror_base)
+                                if BeautifulSoup:
+                                    m_soup = BeautifulSoup(m_req.text, "html.parser")
+                                    h1 = m_soup.find("h1")
+                                    if h1 and h1.text:
+                                        name = h1.text.strip()
+                                    m_desc = m_soup.find("meta", attrs={"name": "description"}) or m_soup.find("meta", property="og:description")
+                                    if m_desc and m_desc.get("content"):
+                                        bio = m_desc.get("content").strip()
+                                break
                     except Exception as me:
                         logger.debug("Instagram mirror fetch error from %s: %s", mirror_base, me)
 
-            # Strategy C: OpenGraph & HTML parsing fallback
-            if not avatar_url and client:
+            # Strategy C: Profile HTML fallback (prefer profile_pic_url_hd JSON over low-res 150x150 og:image)
+            if client:
                 try:
                     r = client.get(profile_url, headers=headers, timeout=12, **kwargs)
                     if r.status_code == 200:
+                        hd_matches = re.findall(r'"profile_pic_url_hd":"([^"]+)"', r.text)
+                        for m_hd in hd_matches:
+                            _add_candidate(m_hd.replace(r"\u0026", "&"))
                         if BeautifulSoup:
                             soup = BeautifulSoup(r.text, "html.parser")
                             og_img = soup.find("meta", property="og:image")
                             og_title = soup.find("meta", property="og:title")
                             og_desc = soup.find("meta", property="og:description")
                             if og_img and og_img.get("content"):
-                                avatar_url = og_img.get("content")
-                            if og_title and og_title.get("content"):
+                                _add_candidate(og_img.get("content"))
+                            if og_title and og_title.get("content") and name == username:
                                 title_text = og_title.get("content")
                                 name = title_text.split("•")[0].strip() or username
-                            if og_desc and og_desc.get("content"):
+                            if og_desc and og_desc.get("content") and not bio:
                                 bio = og_desc.get("content").strip()
-                        if not avatar_url:
-                            matches = re.findall(r'"profile_pic_url_hd":"([^"]+)"', r.text) or re.findall(r'"profile_pic_url":"([^"]+)"', r.text)
-                            if matches:
-                                avatar_url = matches[0].replace(r"\u0026", "&")
+                        reg_matches = re.findall(r'"profile_pic_url":"([^"]+)"', r.text)
+                        for m_reg in reg_matches:
+                            _add_candidate(m_reg.replace(r"\u0026", "&"))
+                        if not avatar_url and avatar_candidates:
+                            avatar_url = avatar_candidates[0][0]
                 except Exception as e:
                     logger.debug("Instagram HTML avatar scrape error: %s", e)
 
@@ -4460,21 +4532,42 @@ class MediaDownloader:
             except Exception:
                 pass
 
-        if not avatar_url:
+        if avatar_url:
+            _add_candidate(avatar_url)
+
+        if not avatar_candidates:
             raise DownloaderError(
                 f"Could not retrieve profile picture for @{username} on {platform}. "
                 "The account may be private, restricted, or does not exist."
             )
 
-        # Download the avatar image file
+        # Download best working avatar candidate (preserves Referer and falls back cleanly on 403/404)
         client = cffi_requests if cffi_requests else requests
         kwargs = {"impersonate": "chrome124"} if cffi_requests else {}
-        try:
-            img_r = client.get(avatar_url, headers=headers, timeout=18, **kwargs)
-            if img_r.status_code != 200 or not img_r.content:
-                raise DownloaderError(f"Failed to download image data from profile CDN (status {img_r.status_code}).")
-        except Exception as e:
-            raise DownloaderError(f"Error downloading profile avatar: {e}")
+        img_r = None
+        chosen_url = avatar_candidates[0][0]
+        last_err_detail = "no response"
+        for cand_u, cand_ref in avatar_candidates:
+            dl_hdrs = dict(headers)
+            if cand_ref:
+                dl_hdrs["Referer"] = cand_ref
+            dl_hdrs["Accept"] = "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"
+            try:
+                resp = client.get(cand_u, headers=dl_hdrs, timeout=18, **kwargs)
+                if resp.status_code == 200 and resp.content and len(resp.content) > 200:
+                    ctype = (resp.headers.get("content-type") or "").lower()
+                    if "text/html" not in ctype:
+                        img_r = resp
+                        chosen_url = cand_u
+                        break
+                last_err_detail = f"status {resp.status_code}"
+            except Exception as e:
+                last_err_detail = str(e)
+                continue
+
+        if img_r is None:
+            raise DownloaderError(f"Failed to download profile avatar from CDN ({last_err_detail}).")
+        avatar_url = chosen_url
 
         # Determine extension from content-type or magic bytes
         c_type = (img_r.headers.get("content-type") or "").lower()
@@ -4495,7 +4588,30 @@ class MediaDownloader:
         valid_file = sanitize_image_file(out_file)
         if not valid_file or not valid_file.exists():
             raise DownloaderError(f"Profile picture for @{username} was invalid or could not be decoded.")
-        valid_file = enhance_profile_avatar(valid_file, min_dimension=1080)
+
+        orig_w, orig_h = 0, 0
+        if Image:
+            try:
+                with Image.open(valid_file) as im_dim:
+                    orig_w, orig_h = im_dim.size
+            except Exception:
+                pass
+
+        is_low_res = bool(orig_w and orig_h and min(orig_w, orig_h) < 400)
+        if is_low_res:
+            # Never stretch tiny 150x150 thumbnails into blurry 1080px smears; keep clean max ~2x
+            valid_file = enhance_profile_avatar(valid_file, min_dimension=min(320, max(orig_w, orig_h) * 2))
+        elif min(orig_w, orig_h) < 640:
+            valid_file = enhance_profile_avatar(valid_file, min_dimension=1080)
+        # If >= 640px, keep exact crisp native CDN resolution untouched!
+
+        final_w, final_h = orig_w, orig_h
+        if Image:
+            try:
+                with Image.open(valid_file) as im_final:
+                    final_w, final_h = im_final.size
+            except Exception:
+                pass
         mb = valid_file.stat().st_size / (1024 * 1024)
 
         clean_name = name.lstrip("@").strip()
@@ -4518,6 +4634,9 @@ class MediaDownloader:
             "bio": bio[:300] if bio else "",
             "profile_url": profile_url or f"https://{platform.lower()}.com/{clean_username}",
             "duration": 0,
+            "width": orig_w or final_w,
+            "height": orig_h or final_h,
+            "is_low_res": is_low_res,
             "thumbnail": avatar_url,
             "filesize_mb": mb,
             "is_profile": True,
