@@ -32,6 +32,10 @@ TELEGRAM_API_HASH = os.getenv("TELEGRAM_API_HASH", "").strip()
 DISKWALA_API_KEY = os.getenv("DISKWALA_API_KEY", "").strip()
 DISKWALA_API_URL = os.getenv("DISKWALA_API_URL", "").strip()
 
+# Optional custom Cobalt API instance for YouTube / Instagram fallback
+COBALT_API_URL = os.getenv("COBALT_API_URL", "").strip()
+COBALT_API_KEY = os.getenv("COBALT_API_KEY", "").strip()
+
 # Admin contact information
 ADMIN_USERNAME = "@RahilAnw4r"
 ADMIN_LINK = "https://t.me/RahilAnw4r"

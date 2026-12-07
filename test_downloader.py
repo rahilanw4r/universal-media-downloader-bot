@@ -1145,6 +1145,74 @@ class TestDownloader(unittest.TestCase):
             self.assertFalse(stale.exists())
             self.assertTrue(fresh.exists())
 
+    def test_youtube_cobalt_video_and_audio_fallback_mock(self):
+        """Verify Cobalt fallback works for both YouTube video and MP3 audio when yt-dlp is bot-blocked."""
+        import asyncio
+        import io
+        from PIL import Image
+
+        buf = io.BytesIO()
+        Image.new("RGB", (64, 64), color="red").save(buf, format="JPEG")
+        fake_thumb_bytes = buf.getvalue()
+        fake_media_bytes = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 1500
+
+        with tempfile.TemporaryDirectory() as td:
+            d = MediaDownloader(download_dir=Path(td))
+
+            def mock_post(url, *args, **kwargs):
+                resp = MagicMock()
+                resp.status_code = 200
+                body = kwargs.get("json", {})
+                if body.get("downloadMode") == "audio":
+                    resp.json.return_value = {
+                        "status": "tunnel",
+                        "url": "https://cobalt.example.com/tunnel/audio.mp3",
+                        "filename": "test_song.mp3",
+                    }
+                else:
+                    resp.json.return_value = {
+                        "status": "tunnel",
+                        "url": "https://cobalt.example.com/tunnel/video.mp4",
+                        "filename": "test_video.mp4",
+                    }
+                return resp
+
+            def mock_get(url, *args, **kwargs):
+                resp = MagicMock()
+                resp.status_code = 200
+                if "oembed" in url:
+                    resp.json.return_value = {
+                        "title": "Test YouTube Video",
+                        "author_name": "TestChannel",
+                        "thumbnail_url": "https://i.ytimg.com/vi/abc/hqdefault.jpg",
+                    }
+                elif "ytimg.com" in url:
+                    resp.content = fake_thumb_bytes
+                else:
+                    resp.headers = {"content-length": str(len(fake_media_bytes))}
+                    resp.iter_content = lambda chunk_size: [fake_media_bytes]
+                    resp.__enter__ = lambda s: s
+                    resp.__exit__ = lambda s, *a: None
+                return resp
+
+            with patch("downloader.requests.post", side_effect=mock_post), patch("downloader.requests.get", side_effect=mock_get):
+                # 1. Video fallback when _download_ytdlp raises bot-block error
+                with patch.object(d, "_download_ytdlp", side_effect=DownloaderError("YouTube blocked")):
+                    vid_res = asyncio.run(d.download_media("https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
+                    self.assertEqual(vid_res["type"], "video")
+                    self.assertEqual(vid_res["title"], "Test YouTube Video")
+                    self.assertEqual(vid_res["uploader"], "TestChannel")
+                    self.assertTrue(Path(vid_res["file_path"]).exists())
+
+                # 2. Audio fallback when _run_ytdlp_with_retries fails
+                with patch.object(d, "_run_ytdlp_with_retries", return_value=(None, Exception("Sign in to confirm you're not a bot"))):
+                    aud_res = asyncio.run(d.download_audio("https://youtu.be/dQw4w9WgXcQ"))
+                    self.assertEqual(aud_res["type"], "audio")
+                    self.assertEqual(aud_res["title"], "Test YouTube Video")
+                    self.assertEqual(aud_res["uploader"], "TestChannel")
+                    self.assertTrue(Path(aud_res["file_path"]).exists())
+                    self.assertTrue(Path(aud_res["thumb_file"]).exists())
+
 
 if __name__ == "__main__":
     unittest.main()

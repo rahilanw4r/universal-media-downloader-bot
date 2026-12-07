@@ -4839,6 +4839,158 @@ class MediaDownloader:
             "filesize_mb": filesize_mb,
         }
 
+    def _get_youtube_oembed_metadata(self, url: str) -> Dict[str, Any]:
+        """Fetch public title, channel name, and thumbnail for a YouTube URL via oEmbed."""
+        meta = {"title": "YouTube Video", "uploader": "YouTube", "thumbnail": None}
+        if not requests:
+            return meta
+        try:
+            r = requests.get(
+                f"https://www.youtube.com/oembed?url={quote(url, safe='')}&format=json",
+                headers={"User-Agent": "Mozilla/5.0"},
+                timeout=6,
+            )
+            if r.status_code == 200:
+                data = r.json()
+                if data.get("title"):
+                    meta["title"] = data["title"].strip()
+                if data.get("author_name"):
+                    meta["uploader"] = data["author_name"].strip()
+                if data.get("thumbnail_url"):
+                    meta["thumbnail"] = data["thumbnail_url"]
+        except Exception as e:
+            logger.debug("YouTube oEmbed lookup failed: %s", e)
+        return meta
+
+    def _download_youtube_cobalt(
+        self,
+        url: str,
+        temp_dir: Path,
+        resolution: Optional[int] = None,
+        audio_only: bool = False,
+        progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Fallback YouTube downloader via Cobalt API when YouTube blocks datacenter/server IPs.
+        Supports both high-quality MP4 video and 192k MP3 audio with oEmbed metadata & artwork.
+        """
+        if not requests:
+            return None
+
+        instances: List[str] = []
+        custom_cobalt = getattr(config, "COBALT_API_URL", "").strip()
+        if custom_cobalt:
+            instances.append(custom_cobalt if custom_cobalt.endswith("/") else custom_cobalt + "/")
+        instances.append("https://cobaltapi.cjs.nz/")
+
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "UniversalMediaDownloader/1.0",
+        }
+        api_key = getattr(config, "COBALT_API_KEY", "").strip()
+        if api_key:
+            headers["Authorization"] = f"Api-Key {api_key}"
+
+        payload: Dict[str, Any] = {"url": url}
+        if audio_only:
+            payload.update({"downloadMode": "audio", "audioFormat": "mp3"})
+        else:
+            payload["videoQuality"] = str(resolution) if (resolution and resolution > 0) else "max"
+
+        meta = self._get_youtube_oembed_metadata(url)
+
+        for inst in instances:
+            try:
+                resp = requests.post(inst, json=payload, headers=headers, timeout=18)
+                if resp.status_code != 200:
+                    logger.debug("Cobalt YouTube %s returned status %s", inst, resp.status_code)
+                    continue
+                data = resp.json()
+                status = data.get("status")
+                dl_url = data.get("url")
+                if status not in ("redirect", "tunnel") or not dl_url:
+                    continue
+
+                raw_name = data.get("filename") or ("youtube_audio.mp3" if audio_only else "youtube_video.mp4")
+                safe_name = re.sub(r'[\\/*?:"<>|]', "", raw_name).strip()
+                if audio_only and not safe_name.lower().endswith(".mp3"):
+                    safe_name = f"{Path(safe_name).stem or 'youtube_audio'}.mp3"
+                elif not audio_only and Path(safe_name).suffix.lower() not in VIDEO_EXTS:
+                    safe_name = f"{Path(safe_name).stem or 'youtube_video'}.mp4"
+
+                out_path = temp_dir / safe_name
+                self._stream_download_file(
+                    dl_url,
+                    out_path,
+                    {"User-Agent": "Mozilla/5.0"},
+                    progress_callback=progress_callback,
+                    timeout=90,
+                )
+                if not out_path.exists() or out_path.stat().st_size < 1000:
+                    continue
+
+                if audio_only:
+                    filesize_mb = out_path.stat().st_size / (1024 * 1024)
+                    active_limit = config.get_max_upload_mb() if hasattr(config, "get_max_upload_mb") else float(config.MAX_FILE_SIZE_MB)
+                    if filesize_mb > active_limit:
+                        raise DownloaderError(
+                            f"Audio file is too large for Telegram ({filesize_mb:.1f} MB > {active_limit:.0f} MB limit)."
+                        )
+
+                    thumb_file = None
+                    if meta.get("thumbnail"):
+                        try:
+                            tr = requests.get(meta["thumbnail"], headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
+                            if tr.status_code == 200 and tr.content:
+                                raw_t = temp_dir / "thumb_raw.jpg"
+                                raw_t.write_bytes(tr.content)
+                                thumb_file = sanitize_image_file(raw_t) or raw_t
+                        except Exception:
+                            thumb_file = None
+
+                    return {
+                        "type": "audio",
+                        "file_path": out_path,
+                        "thumb_file": thumb_file,
+                        "dir_path": temp_dir,
+                        "title": meta["title"],
+                        "uploader": meta["uploader"],
+                        "duration": self._get_file_duration(out_path),
+                        "filesize_mb": filesize_mb,
+                    }
+
+                duration = self._get_file_duration(out_path)
+                out_path, parts, is_comp, is_split, filesize_mb = self._enforce_size_or_split(
+                    out_path,
+                    temp_dir,
+                    duration=duration,
+                    media_type="video",
+                    platform_label="YouTube",
+                )
+                thumb_file = self._extract_video_thumbnail(out_path, temp_dir)
+                return {
+                    "type": "video",
+                    "file_path": out_path,
+                    "file_paths": parts,
+                    "dir_path": temp_dir,
+                    "title": meta["title"],
+                    "uploader": meta["uploader"],
+                    "duration": duration,
+                    "thumbnail": meta.get("thumbnail"),
+                    "thumb_file": thumb_file,
+                    "is_compressed": is_comp,
+                    "is_split": is_split,
+                    "filesize_mb": filesize_mb,
+                }
+            except DownloaderError:
+                raise
+            except Exception as e:
+                logger.debug("Cobalt YouTube fallback failed on %s: %s", inst, e)
+                continue
+
+        return None
+
     async def download_media(
         self,
         url: str,
@@ -4945,10 +5097,24 @@ class MediaDownloader:
             # 7. Main yt-dlp download (handles YouTube, Facebook, Vimeo, Pinterest video, etc.)
             try:
                 return await asyncio.to_thread(self._download_ytdlp, url, temp_dir, resolution, progress_callback)
-            except DownloaderError:
+            except DownloaderError as dl_err:
+                if is_youtube_url(url):
+                    logger.info(f"YouTube yt-dlp failed ({dl_err}); trying Cobalt fallback...")
+                    cb_res = await asyncio.to_thread(
+                        self._download_youtube_cobalt, url, temp_dir, resolution, False, progress_callback
+                    )
+                    if cb_res:
+                        return cb_res
                 raise
             except Exception as ytdl_err:
                 logger.info(f"yt-dlp attempt failed for {url}: {ytdl_err}")
+
+                if is_youtube_url(url):
+                    cb_res = await asyncio.to_thread(
+                        self._download_youtube_cobalt, url, temp_dir, resolution, False, progress_callback
+                    )
+                    if cb_res:
+                        return cb_res
 
                 if is_pinterest_url(url) and Pinterest:
                     try:
@@ -5051,6 +5217,20 @@ class MediaDownloader:
 
         info, err = await asyncio.to_thread(self._run_ytdlp_with_retries, url, _build_audio_opts)
         if err:
+            if is_youtube_url(url):
+                logger.info(f"YouTube yt-dlp audio failed ({err}); trying Cobalt fallback...")
+                try:
+                    cb_aud = await asyncio.to_thread(
+                        self._download_youtube_cobalt, url, temp_dir, None, True, progress_callback
+                    )
+                    if cb_aud:
+                        return cb_aud
+                except DownloaderError:
+                    shutil.rmtree(temp_dir, ignore_errors=True)
+                    raise
+                except Exception as cb_err:
+                    logger.debug(f"YouTube Cobalt audio fallback error: {cb_err}")
+
             shutil.rmtree(temp_dir, ignore_errors=True)
             logger.error(f"Audio download failed: {err}")
             err_lower = str(err).lower()
