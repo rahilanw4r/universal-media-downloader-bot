@@ -274,13 +274,11 @@ def _build_start_view(user, bot_username: str = "") -> Tuple[str, InlineKeyboard
         keyboard.append([InlineKeyboardButton("➕ Add to Group", url=add_group_url)])
     keyboard.append([
         InlineKeyboardButton("📖 Help", callback_data="open_help"),
-        InlineKeyboardButton("ℹ️ About", callback_data="open_about"),
+        InlineKeyboardButton("💬 Contact Dev", url=config.ADMIN_LINK),
     ])
-    contact_row = [InlineKeyboardButton("💬 Contact Dev", url=config.ADMIN_LINK)]
     bmac_url = getattr(config, "BUYMEACOFFEE_URL", "").strip()
     if bmac_url:
-        contact_row.append(InlineKeyboardButton("☕ Buy Me a Coffee", url=bmac_url))
-    keyboard.append(contact_row)
+        keyboard.append([InlineKeyboardButton("☕ Buy Me a Coffee", url=bmac_url)])
     return welcome_text, InlineKeyboardMarkup(keyboard)
 
 
@@ -309,6 +307,7 @@ def _build_help_view(user) -> Tuple[str, InlineKeyboardMarkup]:
             "\n👑 <b>Admin Commands:</b>\n"
             "• <code>/stats</code> — Private bot analytics & user dashboard\n"
             "• <code>/server</code> — Inspect Bot API server status & upload ceiling\n"
+            "• <code>/about</code> — Internal architecture, engines & version specs\n"
             "• <code>/changelog</code> — Latest release notes & broadcast draft\n"
             "• <code>/cookies</code> — Cookie diagnostics, paste upload, or <code>clear</code>\n"
             "• <code>/clean</code> — Purge leftover temp folders in <code>downloads/</code>\n"
@@ -331,8 +330,7 @@ def _build_help_view(user) -> Tuple[str, InlineKeyboardMarkup]:
         "• <code>/mp3 &lt;url&gt;</code> — Extract 192k MP3 audio + cover art\n"
         "• <code>/pfp &lt;user|url&gt;</code> — Download HD profile picture / avatar\n"
         "• <code>/stop</code> — Cancel active downloads & clear sessions\n"
-        "• <code>/ping</code> — Check latency & bot uptime\n"
-        "• <code>/about</code> — Architecture & version info\n"
+        "• <code>/ping</code> — Check bot response latency\n"
         "• <code>/admin</code> — Contact developer / report a bug\n"
         f"{admin_section}\n"
         f"👑 <b>Developer:</b> <a href=\"{config.ADMIN_LINK}\">{config.ADMIN_USERNAME}</a>"
@@ -399,11 +397,18 @@ async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 async def about_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /about command."""
+    """Handle /about command (Admin only)."""
     if not await check_user_auth(update, context):
         return
 
     user = update.effective_user
+    if not config.is_admin(user):
+        await update.effective_message.reply_text(
+            "⛔ <b>Access Denied:</b> This command is restricted to the bot administrator.",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
     active_max = config.get_max_upload_mb()
     about_text = (
         "🤖 <b>Universal Media Downloader</b>\n"
@@ -1854,10 +1859,6 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
         await help_command(update, context)
         return
 
-    if data == "open_about":
-        await about_command(update, context)
-        return
-
     # 3. Refresh Analytics Dashboard (Admin only)
     if data == "refresh_stats":
         if not config.is_admin(user):
@@ -2121,18 +2122,24 @@ async def ping_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     msg = await update.effective_message.reply_text("🏓 <i>Pinging...</i>", parse_mode=ParseMode.HTML)
     latency_ms = int((time.time() - start_time) * 1000)
 
-    active_downloads = get_active_downloads_count()
-
-    ping_text = (
-        "🏓 <b>Pong! Server Status: Operational</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-        f"⚡ <b>Latency:</b> <code>{latency_ms} ms</code>\n"
-        f"⏱️ <b>Uptime:</b> <code>{analytics.format_uptime()}</code>\n"
-        f"🔄 <b>Active Downloads:</b> <code>{active_downloads} / {MAX_CONCURRENT_DOWNLOADS}</code>\n"
-        f"📦 <b>Max Single Upload:</b> <code>{config.get_max_upload_mb():.0f} MB</code>\n"
-        f"🤖 <b>Version:</b> <code>v{config.BOT_VERSION}</code>\n\n"
-        "<i>All download & relay pipelines running smoothly.</i>"
-    )
+    if config.is_admin(update.effective_user):
+        active_downloads = get_active_downloads_count()
+        ping_text = (
+            "🏓 <b>Pong! Server Status: Operational</b>\n"
+            "━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
+            f"⚡ <b>Latency:</b> <code>{latency_ms} ms</code>\n"
+            f"⏱️ <b>Uptime:</b> <code>{analytics.format_uptime()}</code>\n"
+            f"🔄 <b>Active Downloads:</b> <code>{active_downloads} / {MAX_CONCURRENT_DOWNLOADS}</code>\n"
+            f"📦 <b>Max Single Upload:</b> <code>{config.get_max_upload_mb():.0f} MB</code>\n"
+            f"🤖 <b>Version:</b> <code>v{config.BOT_VERSION}</code>\n\n"
+            "<i>All download & relay pipelines running smoothly.</i>"
+        )
+    else:
+        ping_text = (
+            "🏓 <b>Pong!</b>\n"
+            f"⚡ <b>Latency:</b> <code>{latency_ms} ms</code>\n"
+            "<i>Bot is online and ready.</i>"
+        )
     ping_rows = []
     if config.is_admin(update.effective_user):
         ping_rows.append([
@@ -2372,14 +2379,14 @@ async def post_init(application: Application) -> None:
         BotCommand("mp3", "Extract MP3 audio (192kbps)"),
         BotCommand("pfp", "Download HD profile picture / avatar"),
         BotCommand("stop", "Stop active downloads & clear sessions"),
-        BotCommand("ping", "Check bot latency & status"),
+        BotCommand("ping", "Check bot response latency"),
         BotCommand("help", "User manual & instructions"),
-        BotCommand("about", "About bot & specifications"),
         BotCommand("admin", "Contact developer / report a bug"),
     ]
     admin_commands = user_commands + [
         BotCommand("stats", "View private bot analytics (Admin)"),
         BotCommand("server", "Check API limits & server status (Admin)"),
+        BotCommand("about", "About bot internals & specs (Admin)"),
         BotCommand("cookies", "Cookie diagnostics & upload"),
         BotCommand("clean", "Purge leftover temp downloads"),
         BotCommand("changelog", "View latest release notes"),
