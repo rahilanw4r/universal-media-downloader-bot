@@ -2708,156 +2708,167 @@ class MediaDownloader:
         meta_info: Dict[str, Any],
     ) -> Optional[Dict[str, Any]]:
         """
-        Download Instagram reel, video, photo, or multi-item carousel album using SaveInsta API
-        with JWT token decoding directly to Meta CDN endpoints.
+        Download Instagram reel, video, photo, or multi-item carousel album using SaveInsta / Snapinsta API
+        with Chrome TLS impersonation and JWT token decoding directly to Meta CDN endpoints.
         """
-        if not requests:
+        client = cffi_requests if cffi_requests else requests
+        if not client:
             return None
+        cffi_kw = {"impersonate": "chrome124"} if cffi_requests else {}
 
-        headers = {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
-            ),
-            "Referer": "https://saveinsta.to/en",
-        }
+        ua = (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+        )
 
-        try:
-            h_res = requests.get("https://saveinsta.to/en", headers=headers, timeout=10)
-            if h_res.status_code != 200:
-                return None
-            k_exp_m = re.search(r'k_exp\s*=\s*["\']([^"\']+)["\']', h_res.text)
-            k_token_m = re.search(r'k_token\s*=\s*["\']([^"\']+)["\']', h_res.text)
-            if not k_exp_m or not k_token_m:
-                return None
-            k_exp = k_exp_m.group(1)
-            k_token = k_token_m.group(1)
+        for site_base, path_suffix in (
+            ("https://saveinsta.to", "/en"),
+            ("https://snapinsta.to", "/en"),
+        ):
+            try:
+                headers = {"User-Agent": ua, "Referer": site_base + path_suffix}
+                h_res = client.get(site_base + path_suffix, headers=headers, timeout=10, **cffi_kw)
+                if h_res.status_code != 200:
+                    continue
+                k_exp_m = re.search(r'k_exp\s*=\s*["\']([^"\']+)["\']', h_res.text)
+                k_token_m = re.search(r'k_token\s*=\s*["\']([^"\']+)["\']', h_res.text)
+                if not k_exp_m or not k_token_m:
+                    continue
+                k_exp = k_exp_m.group(1)
+                k_token = k_token_m.group(1)
 
-            v_res = requests.post(
-                "https://saveinsta.to/api/userverify",
-                data={"url": canonical_url},
-                headers={**headers, "X-Requested-With": "XMLHttpRequest", "Origin": "https://saveinsta.to"},
-                timeout=10,
-            )
-            cftoken = (v_res.json() if v_res.status_code == 200 else {}).get("token")
-            if not cftoken:
-                return None
-
-            s_data = {
-                "q": canonical_url,
-                "t": "media",
-                "lang": "en",
-                "v": "v2",
-                "k_exp": k_exp,
-                "k_token": k_token,
-                "cftoken": cftoken,
-            }
-            s_res = requests.post(
-                "https://saveinsta.to/api/ajaxSearch",
-                data=s_data,
-                headers={**headers, "X-Requested-With": "XMLHttpRequest", "Origin": "https://saveinsta.to"},
-                timeout=18,
-            )
-            if s_res.status_code != 200:
-                return None
-            s_json = s_res.json()
-            if s_json.get("status") != "ok":
-                return None
-            d_html = s_json.get("data", "")
-            if not d_html:
-                return None
-
-            li_items = re.findall(r'<li\b[^>]*>([\s\S]*?)</li>', d_html) or [d_html]
-            tasks = []
-
-            for idx, li_block in enumerate(li_items[:50]):
-                btn_matches = re.findall(r'href=["\'](https://dl\.snapcdn\.app/saveinsta\?token=[^\s"\'<>]+)["\']', li_block)
-                if not btn_matches:
+                ajax_hdrs = {**headers, "X-Requested-With": "XMLHttpRequest", "Origin": site_base}
+                v_res = client.post(
+                    f"{site_base}/api/userverify",
+                    data={"url": canonical_url},
+                    headers=ajax_hdrs,
+                    timeout=10,
+                    **cffi_kw,
+                )
+                cftoken = (v_res.json() if v_res.status_code == 200 else {}).get("token")
+                if not cftoken:
                     continue
 
-                best_url = None
-                is_vid = False
-                for b_url in btn_matches:
-                    t_val = urllib.parse.parse_qs(urllib.parse.urlparse(b_url).query).get("token", [""])[0]
-                    if t_val:
-                        try:
-                            payload = t_val.split(".")[1]
-                            padded = payload + "=" * (-len(payload) % 4)
-                            d = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
-                            direct = d.get("url", "")
-                            if ".mp4" in direct or "video" in direct:
-                                best_url = direct
-                                is_vid = True
-                                break
-                        except Exception:
-                            pass
+                s_data = {
+                    "q": canonical_url,
+                    "t": "media",
+                    "lang": "en",
+                    "v": "v2",
+                    "k_exp": k_exp,
+                    "k_token": k_token,
+                    "cftoken": cftoken,
+                }
+                s_res = client.post(
+                    f"{site_base}/api/ajaxSearch",
+                    data=s_data,
+                    headers=ajax_hdrs,
+                    timeout=18,
+                    **cffi_kw,
+                )
+                if s_res.status_code != 200:
+                    continue
+                s_json = s_res.json()
+                if s_json.get("status") != "ok":
+                    continue
+                d_html = s_json.get("data", "")
+                if not d_html:
+                    continue
 
-                if not best_url:
-                    first_b = btn_matches[0]
-                    t_val = urllib.parse.parse_qs(urllib.parse.urlparse(first_b).query).get("token", [""])[0]
-                    if t_val:
-                        try:
-                            payload = t_val.split(".")[1]
-                            padded = payload + "=" * (-len(payload) % 4)
-                            d = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
-                            best_url = d.get("url") or first_b
-                        except Exception:
-                            best_url = first_b
-                    else:
-                        best_url = first_b
+                li_items = re.findall(r'<li\b[^>]*>([\s\S]*?)</li>', d_html) or [d_html]
+                tasks = []
+
+                for idx, li_block in enumerate(li_items[:50]):
+                    btn_matches = re.findall(
+                        r'href=["\'](https://dl\.snapcdn\.app/saveinsta\?token=[^\s"\'<>]+)["\']',
+                        li_block,
+                    )
+                    if not btn_matches:
+                        continue
+
+                    best_url = None
                     is_vid = False
+                    for b_url in btn_matches:
+                        t_val = urllib.parse.parse_qs(urllib.parse.urlparse(b_url).query).get("token", [""])[0]
+                        if t_val:
+                            try:
+                                payload = t_val.split(".")[1]
+                                padded = payload + "=" * (-len(payload) % 4)
+                                d = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+                                direct = d.get("url", "")
+                                if ".mp4" in direct or "video" in direct:
+                                    best_url = direct
+                                    is_vid = True
+                                    break
+                            except Exception:
+                                pass
 
-                if best_url:
-                    ext = ".mp4" if is_vid else ".jpg"
-                    dest_path = temp_dir / f"ig_si_{shortcode}_{idx}{ext}"
-                    tasks.append((idx, best_url, is_vid, dest_path))
-
-            if not tasks:
-                return None
-
-            downloaded_files: List[Path] = []
-            ua_header = {"User-Agent": headers["User-Agent"]}
-
-            def _dl_single_task(task_item):
-                i_idx, b_url, is_v, d_path = task_item
-                try:
-                    dl_resp = requests.get(b_url, headers=ua_header, stream=True, timeout=30)
-                    if dl_resp.status_code == 200:
-                        with open(d_path, "wb") as f:
-                            for chunk in dl_resp.iter_content(STREAM_CHUNK_SIZE):
-                                f.write(chunk)
-                        if is_v:
-                            return (i_idx, d_path)
+                    if not best_url:
+                        first_b = btn_matches[0]
+                        t_val = urllib.parse.parse_qs(urllib.parse.urlparse(first_b).query).get("token", [""])[0]
+                        if t_val:
+                            try:
+                                payload = t_val.split(".")[1]
+                                padded = payload + "=" * (-len(payload) % 4)
+                                d = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+                                best_url = d.get("url") or first_b
+                            except Exception:
+                                best_url = first_b
                         else:
+                            best_url = first_b
+                        is_vid = False
+
+                    if best_url:
+                        ext = ".mp4" if is_vid else ".jpg"
+                        dest_path = temp_dir / f"ig_si_{shortcode}_{idx}{ext}"
+                        tasks.append((idx, best_url, is_vid, dest_path))
+
+                if not tasks:
+                    continue
+
+                downloaded_files: List[Path] = []
+                ua_header = {"User-Agent": ua}
+
+                def _dl_single_task(task_item):
+                    i_idx, b_url, is_v, d_path = task_item
+                    try:
+                        dl_resp = (requests.get if requests else client.get)(
+                            b_url, headers=ua_header, stream=True, timeout=30
+                        )
+                        if dl_resp.status_code == 200:
+                            with open(d_path, "wb") as f:
+                                for chunk in dl_resp.iter_content(STREAM_CHUNK_SIZE):
+                                    f.write(chunk)
+                            if is_v:
+                                return (i_idx, d_path)
                             val_img = sanitize_image_file(d_path)
                             if val_img:
                                 return (i_idx, val_img)
-                except Exception as dle:
-                    logger.debug("SaveInsta download task %s error: %s", i_idx, dle)
-                return (i_idx, None)
+                    except Exception as dle:
+                        logger.debug("SaveInsta download task %s error: %s", i_idx, dle)
+                    return (i_idx, None)
 
-            if len(tasks) == 1:
-                _, res_f = _dl_single_task(tasks[0])
-                if res_f:
-                    downloaded_files.append(res_f)
-            else:
-                with ThreadPoolExecutor(max_workers=min(len(tasks), 5)) as pool:
-                    res_items = list(pool.map(_dl_single_task, tasks))
-                    res_items.sort(key=lambda x: x[0])
-                    for _, res_f in res_items:
-                        if res_f:
-                            downloaded_files.append(res_f)
+                if len(tasks) == 1:
+                    _, res_f = _dl_single_task(tasks[0])
+                    if res_f:
+                        downloaded_files.append(res_f)
+                else:
+                    with ThreadPoolExecutor(max_workers=min(len(tasks), 5)) as pool:
+                        res_items = list(pool.map(_dl_single_task, tasks))
+                        res_items.sort(key=lambda x: x[0])
+                        for _, res_f in res_items:
+                            if res_f:
+                                downloaded_files.append(res_f)
 
-            if not downloaded_files:
-                return None
+                if downloaded_files:
+                    title = meta_info.get("title") or "Instagram Post"
+                    author = meta_info.get("uploader") or "Instagram"
+                    duration = meta_info.get("duration", 0)
+                    return self._package_media_files(downloaded_files, temp_dir, title, author, duration=duration)
+            except Exception as e:
+                logger.debug("%s extraction failed for %s: %s", site_base, shortcode, e)
+                continue
 
-            title = meta_info.get("title") or "Instagram Post"
-            author = meta_info.get("uploader") or "Instagram"
-            duration = meta_info.get("duration", 0)
-            return self._package_media_files(downloaded_files, temp_dir, title, author, duration=duration)
-        except Exception as e:
-            logger.debug("SaveInsta extraction failed for %s: %s", shortcode, e)
-            return None
+        return None
 
     def _download_instagram_cobalt(
         self,
@@ -3562,8 +3573,8 @@ class MediaDownloader:
         except Exception as jh_err:
             logger.debug(f"Jackhammer API attempt error: {jh_err}")
 
-        # Step 4: RapidSave / RedditSave video extractor
-        for save_endpoint in ("https://rapidsave.com/info?url=", "https://redditsave.com/info?url="):
+        # Step 4: RapidSave video extractor (skip non-media HTML landing pages)
+        for save_endpoint in ("https://rapidsave.com/info?url=",):
             try:
                 rs_url = f"{save_endpoint}{quote(clean_url, safe='')}"
                 resp = requests.get(rs_url, headers=headers, timeout=12)
@@ -3589,17 +3600,24 @@ class MediaDownloader:
                             except Exception as e:
                                 logger.info("yt-dlp via RapidSave HLS failed, trying direct stream: %s", e)
 
-                        # Direct stream from RapidSave / RedditSave
+                        # Direct stream from RapidSave (validate not HTML/text)
                         target_dl = dl_href if dl_href.startswith("http") else f"https://rapidsave.com{dl_href}"
                         fpath = temp_dir / f"reddit_{uuid.uuid4().hex[:8]}.mp4"
                         dl_hdrs = dict(headers)
                         dl_hdrs["Referer"] = "https://rapidsave.com/"
                         r = requests.get(target_dl, headers=dl_hdrs, stream=True, timeout=60)
-                        if r.status_code == 200:
+                        ctype = (r.headers.get("content-type") or "").lower()
+                        if r.status_code == 200 and "text/html" not in ctype and "text/plain" not in ctype:
                             with open(fpath, "wb") as f:
                                 for chunk in r.iter_content(STREAM_CHUNK_SIZE):
                                     f.write(chunk)
-                            if fpath.exists() and fpath.stat().st_size > 1000:
+                            head_bytes = fpath.read_bytes()[:64].lstrip().lower() if fpath.exists() else b""
+                            is_valid_mp4 = (
+                                fpath.exists()
+                                and fpath.stat().st_size > 2000
+                                and not head_bytes.startswith((b"<html", b"<!doc", b"<head", b"{"))
+                            )
+                            if is_valid_mp4:
                                 mb = fpath.stat().st_size / (1024 * 1024)
                                 thumb_file = self._extract_video_thumbnail(fpath, temp_dir)
                                 return {
@@ -3609,11 +3627,12 @@ class MediaDownloader:
                                     "dir_path": temp_dir,
                                     "title": page_title,
                                     "uploader": "Reddit",
-                                    "duration": 0,
+                                    "duration": self._get_file_duration(fpath),
                                     "thumbnail": None,
                                     "thumb_file": thumb_file,
                                     "filesize_mb": mb,
                                 }
+                            fpath.unlink(missing_ok=True)
             except Exception as rs_err:
                 logger.debug("Save service extraction failed: %s", rs_err)
 
@@ -3654,11 +3673,13 @@ class MediaDownloader:
                     # Stream direct video
                     fpath = temp_dir / f"reddit_video_{uuid.uuid4().hex[:8]}.mp4"
                     r_vid = requests.get(vid_content, headers=vx_headers, stream=True, timeout=60)
-                    if r_vid.status_code == 200:
+                    ctype_v = (r_vid.headers.get("content-type") or "").lower()
+                    if r_vid.status_code == 200 and "text/html" not in ctype_v:
                         with open(fpath, "wb") as f:
                             for chunk in r_vid.iter_content(STREAM_CHUNK_SIZE):
                                 f.write(chunk)
-                        if fpath.exists() and fpath.stat().st_size > 1000:
+                        head_v = fpath.read_bytes()[:64].lstrip().lower() if fpath.exists() else b""
+                        if fpath.exists() and fpath.stat().st_size > 2000 and not head_v.startswith((b"<html", b"<!doc")):
                             mb = fpath.stat().st_size / (1024 * 1024)
                             thumb_file = self._extract_video_thumbnail(fpath, temp_dir)
                             return {
@@ -3668,11 +3689,12 @@ class MediaDownloader:
                                 "dir_path": temp_dir,
                                 "title": title,
                                 "uploader": "Reddit",
-                                "duration": 0,
+                                "duration": self._get_file_duration(fpath),
                                 "thumbnail": None,
                                 "thumb_file": thumb_file,
                                 "filesize_mb": mb,
                             }
+                        fpath.unlink(missing_ok=True)
 
                 # Check images
                 img_metas = soup.find_all("meta", property="og:image")
@@ -5145,7 +5167,13 @@ class MediaDownloader:
             out_files = [target_file]
         else:
             target_file = files[0]
-            media_type = "video"
+            # Check magic bytes in case yt-dlp saved an image under an unknown extension (e.g. .unknown_video)
+            sanitized_img = sanitize_image_file(target_file) if target_file.suffix.lower() not in VIDEO_EXTS else None
+            if sanitized_img and sanitized_img.exists():
+                target_file = sanitized_img
+                media_type = "photo"
+            else:
+                media_type = "document" if target_file.suffix.lower() not in VIDEO_EXTS else "video"
             out_files = [target_file]
 
         duration = (info or {}).get("duration", 0)
