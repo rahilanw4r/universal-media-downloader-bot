@@ -322,6 +322,20 @@ class TestDownloader(unittest.TestCase):
             fake_upd.effective_message.reply_to_message.text = None
             fake_upd.effective_message.reply_to_message.caption = "Check this: https://youtu.be/dQw4w9WgXcQ"
             self.assertEqual(bot._extract_reply_or_arg_text(fake_upd, fake_ctx), "Check this: https://youtu.be/dQw4w9WgXcQ")
+
+            # Verify /pfp empty usage lists all 9 supported sites
+            import asyncio
+            from unittest.mock import AsyncMock
+            pfp_upd = MagicMock()
+            pfp_upd.effective_user = dummy_user
+            pfp_upd.effective_message = MagicMock()
+            pfp_upd.effective_message.reply_to_message = None
+            pfp_upd.effective_message.reply_text = AsyncMock()
+            with patch("bot.check_user_auth", new=AsyncMock(return_value=True)):
+                asyncio.run(bot.profile_command(pfp_upd, fake_ctx))
+            pfp_help_txt = pfp_upd.effective_message.reply_text.call_args[0][0]
+            for site_name in ("Instagram", "YouTube", "TikTok", "Twitter", "Threads", "Reddit", "Pinterest", "GitHub", "Telegram"):
+                self.assertIn(site_name, pfp_help_txt)
         except ModuleNotFoundError as e:
             if "telegram" in str(e):
                 self.skipTest("python-telegram-bot not installed in test environment")
