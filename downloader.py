@@ -5195,7 +5195,8 @@ class MediaDownloader:
                     if not a_stream:
                         continue
                     raw_aud = Path(a_stream.download(output_path=str(temp_dir), filename="pytube_raw_aud"))
-                    mp3_path = temp_dir / f"{re.sub(r'[\\\\/*?:\"<>|]', '', title)[:40].strip() or 'youtube_audio'}.mp3"
+                    safe_title = re.sub(r'[\\/*?:"<>|]', '', title)[:40].strip() or 'youtube_audio'
+                    mp3_path = temp_dir / f"{safe_title}.mp3"
                     cmd = [
                         FFMPEG_EXE, "-y", "-i", str(raw_aud),
                         "-vn", "-acodec", "libmp3lame", "-b:a", "192k",
