@@ -2,6 +2,21 @@
 
 All notable changes to this project are documented here.
 
+## [2.10.0] - 2026-12-07
+
+### Added
+- **YouTube EJS + Deno Engine Overhaul:**
+  - Added automatic JS runtime detection (`deno`, `bun`, `quickjs`, `node >= 22`) and `ejs:github` remote component support for `yt-dlp`.
+  - Updated `requirements.txt` to install `yt-dlp[default]` (including `yt-dlp-ejs`) and `deno` automatically.
+  - Added `is_youtube_url` and `normalize_youtube_url` tracking-parameter cleanup, MP4 stream preference (`merge_output_format: "mp4"`), `noplaylist` protection, and modernized 2026 Innertube client failover (`tv_samsung`, `visionos`, `web_embedded`, `tv`, `android_vr`, `web_safari`).
+- **Automatic Stale Cache Cleanup & Clean Daemon Shutdown:**
+  - Added `MediaDownloader.cleanup_stale_dirs` on bot startup and `atexit` termination for bot-managed `telegram-bot-api` processes.
+
+### Fixed
+- **SaveInsta JWT Decoding:** Added missing `base64` and `urllib.parse` imports in `downloader.py` so SaveInsta CDN token decoding works reliably.
+- **`📁 Full HD File` Delivery & Group `/stop` Isolation:** Fixed `dl:doc:` re-downloads to force uncompressed document delivery (`force_document=True`) and tracked `user_id`/`chat_id` separately in sessions.
+- **Code Deduplication & Cleanup:** Removed dead promotional channel config/helpers, consolidated streaming downloads, size-limit enforcement, yt-dlp retry loops, error reporting, and admin/stats view builders, and isolated unit tests from production `data/bot.db`.
+
 ## [2.9.0] - 2026-11-18
 
 ### Added

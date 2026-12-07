@@ -4,7 +4,7 @@
 
 **A high-performance, modular Telegram bot for downloading media in 100% full original quality from 1,000+ platforms.**
 
-[![Release](https://img.shields.io/badge/Release-v2.8.1-blue.svg?style=for-the-badge)](CHANGELOG.md)
+[![Release](https://img.shields.io/badge/Release-v2.10.0-blue.svg?style=for-the-badge)](CHANGELOG.md)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![License](https://img.shields.io/badge/License-MIT-green.svg?style=for-the-badge)](LICENSE)
 [![Telegram Bot API](https://img.shields.io/badge/Telegram_Bot_API-21.0%2B-2CA5E0.svg?style=for-the-badge&logo=telegram&logoColor=white)](https://github.com/python-telegram-bot/python-telegram-bot)
@@ -166,9 +166,8 @@ All settings are managed via environment variables in `.env`:
 | `DISKWALA_API_KEY` | *Empty* | Optional API key for third-party DiskWala extraction portals |
 | `DISKWALA_API_URL` | *Empty* | Optional custom DiskWala resolver endpoint |
 | `COOKIES_CONTENT` | *Empty* | Netscape format or Base64 cookies string for YouTube/Instagram authentication |
-| `PROMO_CHANNELS_ENABLED` | `false` | Enable non-intrusive interactive recommendation buttons below media deliveries |
-| `MOD_APK_CHANNEL` | *Empty* | Target channel username for Mod APK recommendation button |
-| `WALLPAPER_CHANNEL` | *Empty* | Target channel username for Wallpapers recommendation button |
+| `AUTO_START_LOCAL_BOT_API` | `true` | Auto-start local `telegram-bot-api` daemon when credentials & binary exist |
+| `MAX_CONCURRENT_DOWNLOADS` | `3` | Maximum parallel download jobs per bot instance |
 
 ---
 
@@ -274,12 +273,14 @@ universal-media-downloader-bot/
 ├── bot.py                  # Main Telegram bot runtime, handlers & delivery logic
 ├── downloader.py           # Core media download engine & platform extractors
 ├── config.py               # Centralized configuration & environment loader
+├── local_api_manager.py    # Local Telegram Bot API (2 GB) daemon manager
 ├── analytics.py            # Download metrics, telemetry & user persistence
 ├── test_downloader.py      # Automated unit test suite
 ├── requirements.txt        # Python dependency manifest
 ├── Dockerfile              # Container image specification
 ├── docker-compose.yml      # Multi-container stack (Bot + 2 GB Bot API)
 ├── render.yaml             # Render cloud deployment blueprint
+├── scripts/                # Helper scripts (Local Bot API launcher)
 ├── .env.example            # Environment variables template
 ├── CHANGELOG.md            # Release version history
 └── README.md               # Documentation & quick start guide

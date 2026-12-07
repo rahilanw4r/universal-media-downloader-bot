@@ -22,7 +22,7 @@ except ImportError:
 BASE_DIR = Path(__file__).resolve().parent
 
 # Application Version
-BOT_VERSION = "2.8.1"
+BOT_VERSION = "2.10.0"
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_API_ID = os.getenv("TELEGRAM_API_ID", "").strip()
@@ -98,13 +98,6 @@ ENABLE_VIDEO_COMPRESSION = os.getenv("ENABLE_VIDEO_COMPRESSION", "false").lower(
 
 # Forced channel membership (set to empty or "none" to disable)
 FORCE_SUB_CHANNEL = os.getenv("FORCE_SUB_CHANNEL", "@Bootscreen").strip()
-
-# Promotional recommended channels (Non-forced output recommendation, disabled by default)
-PROMO_CHANNELS_ENABLED = os.getenv("PROMO_CHANNELS_ENABLED", "false").lower() in ("1", "true", "yes")
-MOD_APK_CHANNEL = os.getenv("MOD_APK_CHANNEL", "").strip().lstrip("@")
-WALLPAPER_CHANNEL = os.getenv("WALLPAPER_CHANNEL", "").strip().lstrip("@")
-MOD_APK_URL = f"https://t.me/{MOD_APK_CHANNEL}" if MOD_APK_CHANNEL else ""
-WALLPAPER_URL = f"https://t.me/{WALLPAPER_CHANNEL}" if WALLPAPER_CHANNEL else ""
 
 # Optional: Restrict bot access to specific Telegram user IDs
 _allowed_raw = os.getenv("ALLOWED_TELEGRAM_USER_IDS", "").strip()
@@ -382,13 +375,13 @@ def get_cookies_status() -> Dict[str, Any]:
 
 def get_api_server_info() -> Dict[str, Any]:
     """Get diagnostic information about the Telegram Bot API server and file limits."""
-    is_local = bool(LOCAL_BOT_API_URL)
+    is_local = is_local_api_active()
     return {
         "version": BOT_VERSION,
         "is_local": is_local,
         "base_url": LOCAL_BOT_API_URL if is_local else "https://api.telegram.org",
         "local_mode": LOCAL_BOT_API_LOCAL_MODE if is_local else False,
-        "max_filesize_mb": MAX_FILE_SIZE_MB,
+        "max_filesize_mb": get_max_upload_mb(),
         "auto_split": AUTO_SPLIT_OVERSIZED_VIDEOS,
         "compression_enabled": ENABLE_VIDEO_COMPRESSION,
     }

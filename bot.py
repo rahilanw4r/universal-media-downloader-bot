@@ -3,6 +3,7 @@ import sys
 import html
 import time
 import uuid
+import atexit
 import socket
 import asyncio
 import logging
@@ -62,8 +63,9 @@ logger = logging.getLogger(__name__)
 downloader = MediaDownloader()
 
 # Concurrency limiter to protect host from CPU/memory exhaustion
-MAX_CONCURRENT_DOWNLOADS = int(os.getenv("MAX_CONCURRENT_DOWNLOADS", "3"))
+MAX_CONCURRENT_DOWNLOADS = max(1, int(os.getenv("MAX_CONCURRENT_DOWNLOADS", "3")))
 download_semaphore: Optional[asyncio.Semaphore] = None
+_active_downloads_count = 0
 
 
 def get_download_semaphore() -> asyncio.Semaphore:
@@ -72,6 +74,11 @@ def get_download_semaphore() -> asyncio.Semaphore:
     if download_semaphore is None:
         download_semaphore = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOADS)
     return download_semaphore
+
+
+def get_active_downloads_count() -> int:
+    """Return number of currently running download tasks."""
+    return max(0, _active_downloads_count)
 
 # Active URL sessions for quick actions
 url_sessions: Dict[str, Dict[str, Any]] = {}
@@ -340,11 +347,8 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     )
 
 
-async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle /admin and /contact commands."""
-    if not await check_user_auth(update, context):
-        return
-
+def _build_admin_support_view() -> tuple[str, InlineKeyboardMarkup]:
+    """Build shared Admin & Developer Support text and inline keyboard."""
     admin_text = (
         "👑 <b>Admin & Developer Support</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
@@ -353,16 +357,21 @@ async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         f"• <b>GitHub:</b> <a href=\"https://github.com/rahilanw4r\">github.com/rahilanw4r</a>\n\n"
         "💬 <i>Have questions, suggestions, or found a broken link? Click below to chat directly!</i>"
     )
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("💬 Send Message to @RahilAnw4r", url=config.ADMIN_LINK)]
+    ])
+    return admin_text, keyboard
 
-    keyboard = [
-        [
-            InlineKeyboardButton("💬 Send Message to @RahilAnw4r", url=config.ADMIN_LINK),
-        ]
-    ]
 
+async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle /admin and /contact commands."""
+    if not await check_user_auth(update, context):
+        return
+
+    admin_text, keyboard = _build_admin_support_view()
     await update.message.reply_text(
         admin_text,
-        reply_markup=InlineKeyboardMarkup(keyboard),
+        reply_markup=keyboard,
         parse_mode=ParseMode.HTML,
         disable_web_page_preview=True,
     )
@@ -404,18 +413,16 @@ def get_changelog_text() -> str:
         f"📢 <b>Universal Media Downloader v{config.BOT_VERSION} Release Notes</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
         f"🚀 <b>v{config.BOT_VERSION} (Latest Release):</b>\n\n"
+        "• ▶️ <b>YouTube EJS + Deno Engine Overhaul:</b>\n"
+        "  Automatic JS runtime detection (Deno/Bun/QuickJS/Node), EJS solver integration, MP4 stream prioritization, and modernized Innertube client failover.\n\n"
         "• 📸 <b>Native 1080p Instagram Engine:</b>\n"
-        "  Full unauthenticated Instagram extraction for Reels, single videos, photo posts, and multi-slide carousels via SaveInsta & Cobalt direct CDN bypass without requiring login session cookies.\n\n"
+        "  Full unauthenticated Instagram extraction for Reels, single videos, photo posts, and carousels via SaveInsta & Cobalt direct CDN bypass.\n\n"
         "• 👤 <b>Universal HD Profile Picture Downloader (<code>/pfp</code>):</b>\n"
-        "  Download crystal clear full HD (1080x1080) avatars and profile pictures from Instagram, GitHub, Telegram, X/Twitter, YouTube, TikTok, Pinterest, Reddit & Threads with uncompressed document file fallback.\n\n"
-        "• 🔘 <b>Interactive Inline Action Buttons:</b>\n"
-        "  Instant Full HD uncompressed file delivery (<code>📁 Full HD File</code>), MP3 audio extraction, and direct profile open button attached to all media outputs.\n\n"
-        "• 🎵 <b>TikTok Direct Engine (No Watermark):</b>\n"
-        "  High-speed direct engine delivering HD videos without watermarks, full photo carousel albums, and pristine 192kbps MP3 audio.\n\n"
-        "• 📦 <b>DiskWala & TeraBox Overhaul:</b>\n"
-        "  Full integration for DiskWala across /app, /s, /c with direct stream resolvers, and fast TeraBox jsToken extraction.\n\n"
-        "• ⚡ <b>Local Bot API Auto-Detection & Fallback:</b>\n"
-        "  Smooth pre-flight health check with automatic Cloud Telegram API fallback if the local API server is offline.\n\n"
+        "  Crystal clear full HD avatars across Instagram, GitHub, Telegram, X/Twitter, YouTube, TikTok, Pinterest, Reddit & Threads with working Full HD document delivery.\n\n"
+        "• 🎵 <b>TikTok, Reddit, DiskWala & TeraBox Engines:</b>\n"
+        "  Watermark-free TikTok streams, DASH-merged Reddit video/audio, and high-speed TeraBox/DiskWala direct streaming.\n\n"
+        "• ⚡ <b>Local Bot API 2 GB Mode & Smart Cleanup:</b>\n"
+        "  Automatic Local Bot API daemon management, 2GB+ lossless FFmpeg auto-splitting, and automatic stale cache cleanup.\n\n"
         "━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
         "💡 <i>Tip: Forward this announcement directly to your community group or broadcast it to users with /broadcast!</i>"
     )
@@ -437,30 +444,30 @@ async def changelog_command(update: Update, context: ContextTypes.DEFAULT_TYPE) 
     await update.message.reply_text(get_changelog_text(), parse_mode=ParseMode.HTML)
 
 
+def _build_stats_view(user) -> tuple[str, InlineKeyboardMarkup]:
+    """Build shared analytics dashboard text and keyboard for admin/public views."""
+    if config.is_admin(user):
+        text = analytics.format_admin_dashboard()
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔄 Refresh Stats", callback_data="refresh_stats")]
+        ])
+    else:
+        text = analytics.format_public_dashboard()
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("💬 Contact Admin", url=config.ADMIN_LINK)]
+        ])
+    return text, keyboard
+
+
 async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /stats and /analytics commands."""
     if not await check_user_auth(update, context):
         return
 
-    user = update.effective_user
-    if config.is_admin(user):
-        text = analytics.format_admin_dashboard()
-        keyboard = [
-            [
-                InlineKeyboardButton("🔄 Refresh Stats", callback_data="refresh_stats"),
-            ]
-        ]
-    else:
-        text = analytics.format_public_dashboard()
-        keyboard = [
-            [
-                InlineKeyboardButton("💬 Contact Admin", url=config.ADMIN_LINK),
-            ]
-        ]
-
+    text, keyboard = _build_stats_view(update.effective_user)
     await update.message.reply_text(
         text,
-        reply_markup=InlineKeyboardMarkup(keyboard),
+        reply_markup=keyboard,
         parse_mode=ParseMode.HTML,
         disable_web_page_preview=True,
     )
@@ -575,11 +582,6 @@ def format_duration(seconds: float) -> str:
     return f"{mins:02d}:{secs:02d}"
 
 
-def get_promo_caption_footer() -> str:
-    """Return promotional channel footer text for media captions (disabled in captions; buttons used instead)."""
-    return ""
-
-
 def get_media_post_keyboard(
     vid_session_id: Optional[str] = None,
     doc_session_id: Optional[str] = None,
@@ -600,6 +602,32 @@ def get_media_post_keyboard(
     return InlineKeyboardMarkup(rows) if rows else None
 
 
+async def _send_or_edit_error(
+    status_msg,
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    error_text: str,
+) -> None:
+    """Edit status_msg with error_text, or delete and send a fresh error message if editing fails."""
+    try:
+        await status_msg.edit_text(
+            text=error_text,
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+        )
+    except Exception:
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text=error_text,
+            parse_mode=ParseMode.HTML,
+            disable_web_page_preview=True,
+        )
+
+
 async def execute_download(
     chat_id: int,
     status_msg,
@@ -607,11 +635,14 @@ async def execute_download(
     platform: str,
     action: str,
     context: ContextTypes.DEFAULT_TYPE,
+    user_id: Optional[int] = None,
+    force_document: bool = False,
 ) -> None:
     """Perform download with live progress bar and deliver media to Telegram with concurrency protection."""
+    global _active_downloads_count
     cur_task = asyncio.current_task()
     if cur_task:
-        register_user_task(chat_id, cur_task)
+        register_user_task(user_id or chat_id, cur_task)
 
     sem = get_download_semaphore()
     if sem.locked():
@@ -624,10 +655,38 @@ async def execute_download(
             pass
 
     async with sem:
-        loop = asyncio.get_running_loop()
-        tracker = ProgressTracker(status_msg, loop, platform)
+        _active_downloads_count += 1
+        try:
+            loop = asyncio.get_running_loop()
+            tracker = ProgressTracker(status_msg, loop, platform)
+            await _run_execute_download(
+                chat_id=chat_id,
+                status_msg=status_msg,
+                target_url=target_url,
+                platform=platform,
+                action=action,
+                context=context,
+                tracker=tracker,
+                user_id=user_id or chat_id,
+                force_document=force_document,
+            )
+        finally:
+            _active_downloads_count = max(0, _active_downloads_count - 1)
 
-        if action == "media":
+
+async def _run_execute_download(
+    chat_id: int,
+    status_msg,
+    target_url: str,
+    platform: str,
+    action: str,
+    context: ContextTypes.DEFAULT_TYPE,
+    tracker: ProgressTracker,
+    user_id: int,
+    force_document: bool = False,
+) -> None:
+    """Core download and Telegram delivery routine executed under semaphore."""
+    if action == "media":
             link_type = detect_link_type(target_url)
             clean_url_lower = target_url.lower()
             is_profile_link = (link_type == "profile" or is_profile_url(target_url))
@@ -669,14 +728,18 @@ async def execute_download(
                     "url": target_url,
                     "platform": platform,
                     "time": time.time(),
-                    "user_id": chat_id,
+                    "user_id": user_id,
+                    "chat_id": chat_id,
                     "file_path": str(result.get("file_path", "")),
                 }
                 cleanup_expired_sessions()
 
                 # 0. Profile Picture / Avatar delivery
                 if result.get("is_profile"):
-                    await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_PHOTO)
+                    await context.bot.send_chat_action(
+                        chat_id=chat_id,
+                        action=ChatAction.UPLOAD_DOCUMENT if force_document else ChatAction.UPLOAD_PHOTO,
+                    )
                     file_path = result["file_path"]
                     name = result.get("name") or title
                     username = result.get("username", "")
@@ -699,35 +762,57 @@ async def execute_download(
                     action_row = []
                     if profile_url and profile_url.startswith("http"):
                         action_row.append(InlineKeyboardButton("🔗 Open Profile", url=profile_url))
-                    action_row.append(InlineKeyboardButton("📁 Full HD File", callback_data=f"dl:doc:{vid_session_id}"))
+                    if not force_document:
+                        action_row.append(InlineKeyboardButton("📁 Full HD File", callback_data=f"dl:doc:{vid_session_id}"))
                     if action_row:
                         pfp_buttons.append(action_row)
                     pfp_keyboard = InlineKeyboardMarkup(pfp_buttons) if pfp_buttons else None
 
                     with open(file_path, "rb") as f:
                         try:
-                            await context.bot.send_photo(
-                                chat_id=chat_id,
-                                photo=f,
-                                caption=caption,
-                                parse_mode=ParseMode.HTML,
-                                reply_markup=pfp_keyboard,
-                                read_timeout=300,
-                                write_timeout=300,
-                            )
+                            if force_document:
+                                await context.bot.send_document(
+                                    chat_id=chat_id,
+                                    document=f,
+                                    caption=caption,
+                                    parse_mode=ParseMode.HTML,
+                                    reply_markup=pfp_keyboard,
+                                    read_timeout=300,
+                                    write_timeout=300,
+                                )
+                            else:
+                                await context.bot.send_photo(
+                                    chat_id=chat_id,
+                                    photo=f,
+                                    caption=caption,
+                                    parse_mode=ParseMode.HTML,
+                                    reply_markup=pfp_keyboard,
+                                    read_timeout=300,
+                                    write_timeout=300,
+                                )
                         except Exception as e:
                             err_str = str(e).lower()
                             if "parse entities" in err_str:
                                 f.seek(0)
                                 plain_caption = f"👤 {name} (@{username})\n\n▫️ Platform: {platform}\n▫️ Size: {filesize_mb:.2f} MB"
-                                await context.bot.send_photo(
-                                    chat_id=chat_id,
-                                    photo=f,
-                                    caption=plain_caption,
-                                    reply_markup=pfp_keyboard,
-                                    read_timeout=300,
-                                    write_timeout=300,
-                                )
+                                if force_document:
+                                    await context.bot.send_document(
+                                        chat_id=chat_id,
+                                        document=f,
+                                        caption=plain_caption,
+                                        reply_markup=pfp_keyboard,
+                                        read_timeout=300,
+                                        write_timeout=300,
+                                    )
+                                else:
+                                    await context.bot.send_photo(
+                                        chat_id=chat_id,
+                                        photo=f,
+                                        caption=plain_caption,
+                                        reply_markup=pfp_keyboard,
+                                        read_timeout=300,
+                                        write_timeout=300,
+                                    )
                             elif "image_process_failed" in err_str:
                                 f.seek(0)
                                 await context.bot.send_document(
@@ -743,7 +828,10 @@ async def execute_download(
 
                 # 1. Single Photo delivery
                 elif media_type == "photo":
-                    await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_PHOTO)
+                    await context.bot.send_chat_action(
+                        chat_id=chat_id,
+                        action=ChatAction.UPLOAD_DOCUMENT if force_document else ChatAction.UPLOAD_PHOTO,
+                    )
                     file_path = result["file_path"]
                     caption = (
                         f"🖼️ <b>{html.escape(title[:100])}</b>\n\n"
@@ -752,33 +840,54 @@ async def execute_download(
                     )
                     photo_keyboard = get_media_post_keyboard(
                         vid_session_id=vid_session_id if is_video_link else None,
-                        doc_session_id=vid_session_id,
+                        doc_session_id=None if force_document else vid_session_id,
                     )
 
                     with open(file_path, "rb") as f:
                         try:
-                            await context.bot.send_photo(
-                                chat_id=chat_id,
-                                photo=f,
-                                caption=caption,
-                                parse_mode=ParseMode.HTML,
-                                reply_markup=photo_keyboard,
-                                read_timeout=300,
-                                write_timeout=300,
-                            )
+                            if force_document:
+                                await context.bot.send_document(
+                                    chat_id=chat_id,
+                                    document=f,
+                                    caption=caption,
+                                    parse_mode=ParseMode.HTML,
+                                    reply_markup=photo_keyboard,
+                                    read_timeout=300,
+                                    write_timeout=300,
+                                )
+                            else:
+                                await context.bot.send_photo(
+                                    chat_id=chat_id,
+                                    photo=f,
+                                    caption=caption,
+                                    parse_mode=ParseMode.HTML,
+                                    reply_markup=photo_keyboard,
+                                    read_timeout=300,
+                                    write_timeout=300,
+                                )
                         except Exception as e:
                             err_str = str(e).lower()
                             if "parse entities" in err_str:
                                 f.seek(0)
                                 plain_caption = f"🖼️ {title[:100]}\n\n▫️ Platform: {platform}\n▫️ Size: {filesize_mb:.1f} MB"
-                                await context.bot.send_photo(
-                                    chat_id=chat_id,
-                                    photo=f,
-                                    caption=plain_caption,
-                                    reply_markup=photo_keyboard,
-                                    read_timeout=300,
-                                    write_timeout=300,
-                                )
+                                if force_document:
+                                    await context.bot.send_document(
+                                        chat_id=chat_id,
+                                        document=f,
+                                        caption=plain_caption,
+                                        reply_markup=photo_keyboard,
+                                        read_timeout=300,
+                                        write_timeout=300,
+                                    )
+                                else:
+                                    await context.bot.send_photo(
+                                        chat_id=chat_id,
+                                        photo=f,
+                                        caption=plain_caption,
+                                        reply_markup=photo_keyboard,
+                                        read_timeout=300,
+                                        write_timeout=300,
+                                    )
                             elif "image_process_failed" in err_str:
                                 logger.warning("send_photo rejected with image_process_failed; falling back to document")
                                 f.seek(0)
@@ -1262,38 +1371,24 @@ async def execute_download(
                         f"Admin can upload an updated <code>cookies.txt</code> using <code>/cookies</code> or configure credentials in <code>.env</code>."
                     )
                 elif any(x in raw_err.lower() for x in ("too large", "limit", "exceeds")):
+                    active_max = config.get_max_upload_mb()
                     help_note = (
-                        f"\n\n📦 <b>Size Limit Notice:</b> Current upload limit is {config.MAX_FILE_SIZE_MB:.0f}MB. "
+                        f"\n\n📦 <b>Size Limit Notice:</b> Current upload limit is {active_max:.0f}MB. "
                         "To upload files up to 2,000MB (2 GB), configure a Local Bot API server in <code>.env</code>."
                     )
                 else:
                     help_note = f"\n\n💬 <i>Need help? Contact developer <a href=\"{config.ADMIN_LINK}\">{config.ADMIN_USERNAME}</a>.</i>"
 
                 error_text = f"❌ <b>Download Failed:</b>\n{html.escape(raw_err)}{help_note}"
-                try:
-                    await status_msg.edit_text(
-                        text=error_text,
-                        parse_mode=ParseMode.HTML,
-                        disable_web_page_preview=True,
-                    )
-                except Exception:
-                    try:
-                        await status_msg.delete()
-                    except Exception:
-                        pass
-                    await context.bot.send_message(
-                        chat_id=chat_id,
-                        text=error_text,
-                        parse_mode=ParseMode.HTML,
-                        disable_web_page_preview=True,
-                    )
+                await _send_or_edit_error(status_msg, context, chat_id, error_text)
             except Exception as e:
                 logger.exception("Unexpected error sending media")
                 raw_err = str(e)
                 if "image_process_failed" in raw_err.lower():
                     friendly_err = "Telegram rejected image format rendering. Please try again."
                 elif any(x in raw_err.lower() for x in ("file is too big", "too large", "entity too large", "413")):
-                    friendly_err = f"File exceeds Telegram's {config.MAX_FILE_SIZE_MB:.0f}MB upload limit. Run a Local Bot API server to unlock 2,000MB (2 GB)."
+                    active_max = config.get_max_upload_mb()
+                    friendly_err = f"File exceeds Telegram's {active_max:.0f}MB upload limit. Run a Local Bot API server to unlock 2,000MB (2 GB)."
                 else:
                     friendly_err = html.escape(raw_err)
 
@@ -1301,25 +1396,9 @@ async def execute_download(
                     f"❌ <b>Error uploading media:</b> {friendly_err}\n\n"
                     f"💬 <i>Contact developer <a href=\"{config.ADMIN_LINK}\">{config.ADMIN_USERNAME}</a> for assistance.</i>"
                 )
-                try:
-                    await status_msg.edit_text(
-                        text=error_text,
-                        parse_mode=ParseMode.HTML,
-                        disable_web_page_preview=True,
-                    )
-                except Exception:
-                    try:
-                        await status_msg.delete()
-                    except Exception:
-                        pass
-                    await context.bot.send_message(
-                        chat_id=chat_id,
-                        text=error_text,
-                        parse_mode=ParseMode.HTML,
-                        disable_web_page_preview=True,
-                    )
+                await _send_or_edit_error(status_msg, context, chat_id, error_text)
 
-        elif action == "audio":
+    elif action == "audio":
             try:
                 await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_VOICE)
             except Exception:
@@ -1431,38 +1510,14 @@ async def execute_download(
                     f"❌ <b>Audio Extraction Failed:</b>\n{html.escape(str(e))}\n\n"
                     f"💬 <i>Contact developer <a href=\"{config.ADMIN_LINK}\">{config.ADMIN_USERNAME}</a>.</i>"
                 )
-                try:
-                    await status_msg.edit_text(text=err_text, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
-                except Exception:
-                    try:
-                        await status_msg.delete()
-                    except Exception:
-                        pass
-                    await context.bot.send_message(
-                        chat_id=chat_id,
-                        text=err_text,
-                        parse_mode=ParseMode.HTML,
-                        disable_web_page_preview=True,
-                    )
+                await _send_or_edit_error(status_msg, context, chat_id, err_text)
             except Exception as e:
                 logger.exception("Unexpected error sending audio")
                 err_text = (
                     f"❌ <b>Error uploading audio:</b> {html.escape(str(e))}\n\n"
                     f"💬 <i>Contact developer <a href=\"{config.ADMIN_LINK}\">{config.ADMIN_USERNAME}</a> for assistance.</i>"
                 )
-                try:
-                    await status_msg.edit_text(text=err_text, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
-                except Exception:
-                    try:
-                        await status_msg.delete()
-                    except Exception:
-                        pass
-                    await context.bot.send_message(
-                        chat_id=chat_id,
-                        text=err_text,
-                        parse_mode=ParseMode.HTML,
-                        disable_web_page_preview=True,
-                    )
+                await _send_or_edit_error(status_msg, context, chat_id, err_text)
 
 
 async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1492,6 +1547,7 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
                 platform=plat,
                 action="media",
                 context=context,
+                user_id=message.from_user.id if message.from_user else message.chat.id,
             )
         return
 
@@ -1533,6 +1589,7 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         platform=platform,
         action="media",
         context=context,
+        user_id=message.from_user.id if message.from_user else message.chat.id,
     )
 
 
@@ -1571,17 +1628,10 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
 
     # 1. Open Admin Contact
     if data == "open_admin":
-        keyboard = [
-            [InlineKeyboardButton("💬 Message @RahilAnw4r", url=config.ADMIN_LINK)]
-        ]
+        admin_text, keyboard = _build_admin_support_view()
         await query.message.reply_text(
-            f"👑 <b>Admin & Developer Support</b>\n"
-            f"━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-            f"• <b>Developer:</b> Rahil Anwar\n"
-            f"• <b>Telegram:</b> <a href=\"{config.ADMIN_LINK}\">{config.ADMIN_USERNAME}</a>\n"
-            f"• <b>GitHub:</b> <a href=\"https://github.com/rahilanw4r\">github.com/rahilanw4r</a>\n\n"
-            "💬 <i>Have questions, suggestions, or found a broken link? Click below to chat directly!</i>",
-            reply_markup=InlineKeyboardMarkup(keyboard),
+            admin_text,
+            reply_markup=keyboard,
             parse_mode=ParseMode.HTML,
             disable_web_page_preview=True,
         )
@@ -1594,26 +1644,11 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
 
     # 3. Refresh Analytics Dashboard
     if data == "refresh_stats":
-        user = update.effective_user
-        if config.is_admin(user):
-            text = analytics.format_admin_dashboard()
-            keyboard = [
-                [
-                    InlineKeyboardButton("🔄 Refresh Stats", callback_data="refresh_stats"),
-                ]
-            ]
-        else:
-            text = analytics.format_public_dashboard()
-            keyboard = [
-                [
-                    InlineKeyboardButton("💬 Contact Admin", url=config.ADMIN_LINK),
-                ]
-            ]
-
+        text, keyboard = _build_stats_view(update.effective_user)
         try:
             await query.edit_message_text(
                 text,
-                reply_markup=InlineKeyboardMarkup(keyboard),
+                reply_markup=keyboard,
                 parse_mode=ParseMode.HTML,
                 disable_web_page_preview=True,
             )
@@ -1665,6 +1700,7 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
             platform=platform,
             action="audio",
             context=context,
+            user_id=user_id,
         )
 
     # Full HD Document delivery (uncompressed)
@@ -1673,13 +1709,11 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
         if stored_path and Path(stored_path).exists():
             await context.bot.send_chat_action(chat_id=chat_id, action=ChatAction.UPLOAD_DOCUMENT)
             doc_caption = f"📁 <b>Full-Resolution File (Original Quality)</b>\n▫️ <b>Platform:</b> {html.escape(platform)}"
-            doc_kb = get_media_post_keyboard()
             with open(stored_path, "rb") as f:
                 await query.message.reply_document(
                     document=f,
                     caption=doc_caption,
                     parse_mode=ParseMode.HTML,
-                    reply_markup=doc_kb,
                     read_timeout=300,
                     write_timeout=300,
                 )
@@ -1695,6 +1729,8 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
                 platform=platform,
                 action="media",
                 context=context,
+                user_id=user_id,
+                force_document=True,
             )
 
 
@@ -1731,6 +1767,7 @@ async def audio_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         platform=platform,
         action="audio",
         context=context,
+        user_id=message.from_user.id if message.from_user else message.chat.id,
     )
 
 
@@ -1788,6 +1825,7 @@ async def profile_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         platform=platform,
         action="media",
         context=context,
+        user_id=message.from_user.id if message.from_user else message.chat.id,
     )
 
 
@@ -1846,15 +1884,14 @@ async def ping_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     msg = await update.effective_message.reply_text("🏓 <i>Pinging...</i>", parse_mode=ParseMode.HTML)
     latency_ms = int((time.time() - start_time) * 1000)
 
-    sem = get_download_semaphore()
-    active_downloads = MAX_CONCURRENT_DOWNLOADS - sem._value if sem else 0
+    active_downloads = get_active_downloads_count()
 
     ping_text = (
         "🏓 <b>Pong! Server Status: Operational</b>\n"
         "━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
         f"⚡ <b>Latency:</b> <code>{latency_ms} ms</code>\n"
         f"⏱️ <b>Uptime:</b> <code>{analytics.format_uptime()}</code>\n"
-        f"🔄 <b>Active Downloads:</b> <code>{max(0, active_downloads)} / {MAX_CONCURRENT_DOWNLOADS}</code>\n"
+        f"🔄 <b>Active Downloads:</b> <code>{active_downloads} / {MAX_CONCURRENT_DOWNLOADS}</code>\n"
         f"🤖 <b>Architecture:</b> Python 3 • yt-dlp • FFmpeg • Gallery-DL\n\n"
         f"<i>All download pipelines running smoothly.</i>"
     )
@@ -1875,16 +1912,17 @@ async def server_status_command(update: Update, context: ContextTypes.DEFAULT_TY
     import local_api_manager
     status = local_api_manager.get_local_api_status()
     is_local = bool(config.LOCAL_BOT_API_URL and status.get("is_running"))
+    active_max_mb = config.get_max_upload_mb()
 
     mode_title = "🌐 Local Telegram Bot API (2,000 MB / 2 GB Mode)" if is_local else "☁️ Cloud Telegram API (50 MB Mode)"
     status_icon = "🟢 ACTIVE" if is_local else "🟡 CLOUD DEFAULT"
-    limit_note = " (2.0 GB)" if config.MAX_FILE_SIZE_MB >= 1000 else " (50 MB)"
+    limit_note = " (2.0 GB)" if active_max_mb >= 1000 else " (50 MB)"
 
     text = (
         f"🚀 <b>Bot API Server Status:</b> <code>{status_icon}</code>\n"
         "━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
         f"▫️ <b>Current Architecture:</b> {mode_title}\n"
-        f"▫️ <b>Max Single Upload:</b> <code>{config.MAX_FILE_SIZE_MB:.0f} MB</code>{limit_note}\n"
+        f"▫️ <b>Max Single Upload:</b> <code>{active_max_mb:.0f} MB</code>{limit_note}\n"
         f"▫️ <b>Local Zero-Copy Transfer:</b> <code>{'Enabled' if config.LOCAL_BOT_API_LOCAL_MODE else 'Disabled'}</code>\n"
         f"▫️ <b>2GB+ Video Auto-Split:</b> <code>{'Enabled (~1.95 GB parts)' if config.AUTO_SPLIT_OVERSIZED_VIDEOS else 'Disabled'}</code>\n"
         f"▫️ <b>API Server Endpoint:</b> <code>{html.escape(config.LOCAL_BOT_API_URL or 'https://api.telegram.org')}</code>\n"
@@ -1948,6 +1986,19 @@ async def clean_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     )
 
 
+def _format_cookies_updated_msg(st: Dict[str, Any]) -> str:
+    """Build shared confirmation text after saving updated cookies."""
+    return (
+        f"✅ <b>Cookies Updated Successfully!</b>\n\n"
+        f"• <b>Total Cookies:</b> <code>{st.get('total_cookies', 0)}</code>\n"
+        f"• <b>YouTube Cookies:</b> <code>{st.get('youtube_cookies', 0)}</code>\n"
+        f"• <b>Instagram Cookies:</b> <code>{st.get('instagram_cookies', 0)}</code>\n"
+        f"• <b>TeraBox Cookies:</b> <code>{st.get('terabox_cookies', 0)}</code>\n"
+        f"• <b>Saved to:</b> <code>{html.escape(str(st.get('path')))}</code>\n\n"
+        f"🎉 The bot is now using your updated cookies for all downloads!"
+    )
+
+
 async def cookies_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle /cookies - Admin diagnostic command to check YouTube and platform cookies status, or /cookies clear."""
     if not await check_user_auth(update, context):
@@ -1978,16 +2029,7 @@ async def cookies_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         raw_text = update.message.text.split(None, 1)[1] if " " in update.message.text else ""
         if raw_text and config.save_cookies_file(raw_text):
             st = config.get_cookies_status()
-            await update.message.reply_text(
-                f"✅ <b>Cookies Updated Successfully!</b>\n\n"
-                f"• <b>Total Cookies:</b> <code>{st.get('total_cookies', 0)}</code>\n"
-                f"• <b>YouTube Cookies:</b> <code>{st.get('youtube_cookies', 0)}</code>\n"
-                f"• <b>Instagram Cookies:</b> <code>{st.get('instagram_cookies', 0)}</code>\n"
-                f"• <b>TeraBox Cookies:</b> <code>{st.get('terabox_cookies', 0)}</code>\n"
-                f"• <b>Saved to:</b> <code>{html.escape(str(st.get('path')))}</code>\n\n"
-                f"🎉 The bot is now using your updated cookies for all downloads!",
-                parse_mode=ParseMode.HTML,
-            )
+            await update.message.reply_text(_format_cookies_updated_msg(st), parse_mode=ParseMode.HTML)
             return
 
     st = config.get_cookies_status()
@@ -2047,16 +2089,7 @@ async def admin_document_handler(update: Update, context: ContextTypes.DEFAULT_T
         success = config.save_cookies_file(content)
         if success:
             st = config.get_cookies_status()
-            await status_msg.edit_text(
-                f"✅ <b>Cookies Updated Successfully!</b>\n\n"
-                f"• <b>Total Cookies:</b> <code>{st.get('total_cookies', 0)}</code>\n"
-                f"• <b>YouTube Cookies:</b> <code>{st.get('youtube_cookies', 0)}</code>\n"
-                f"• <b>Instagram Cookies:</b> <code>{st.get('instagram_cookies', 0)}</code>\n"
-                f"• <b>TeraBox Cookies:</b> <code>{st.get('terabox_cookies', 0)}</code>\n"
-                f"• <b>Saved to:</b> <code>{html.escape(str(st.get('path')))}</code>\n\n"
-                f"🎉 The bot is now using your updated cookies for all downloads!",
-                parse_mode=ParseMode.HTML,
-            )
+            await status_msg.edit_text(_format_cookies_updated_msg(st), parse_mode=ParseMode.HTML)
         else:
             await status_msg.edit_text(
                 "❌ <b>Invalid Cookie Content:</b> Could not parse any valid cookie entries from file. "
@@ -2084,6 +2117,7 @@ async def post_init(application: Application) -> None:
         BotCommand("mp3", "Extract MP3 audio (192kbps)"),
         BotCommand("stop", "Stop active downloads & clear sessions"),
         BotCommand("ping", "Check bot latency & server status"),
+        BotCommand("server", "Check 2GB Local Bot API server status"),
         BotCommand("stats", "View download analytics"),
         BotCommand("help", "User manual & instructions"),
         BotCommand("about", "About bot & specifications"),
@@ -2139,6 +2173,11 @@ def main():
         print("=" * 60 + "\n")
         return
 
+    # Clean up stale temporary download directories left by prior runs
+    cleaned_dirs = downloader.cleanup_stale_dirs(max_age_seconds=7200)
+    if cleaned_dirs:
+        logger.info("Cleaned up %d stale temporary download folder(s).", cleaned_dirs)
+
     # Start health check server for cloud hosting platforms (Render, Koyeb, etc.)
     start_health_server()
 
@@ -2147,6 +2186,7 @@ def main():
     if getattr(config, "AUTO_START_LOCAL_BOT_API", True) and config.TELEGRAM_API_ID and config.TELEGRAM_API_HASH:
         if not local_api_manager.is_server_listening(port=8081):
             if local_api_manager.start_local_bot_api(config.TELEGRAM_API_ID, config.TELEGRAM_API_HASH, port=8081):
+                atexit.register(local_api_manager.stop_local_bot_api)
                 config.LOCAL_BOT_API_URL = "http://127.0.0.1:8081"
                 config.LOCAL_BOT_API_LOCAL_MODE = True
                 config.MAX_FILE_SIZE_MB = 2000.0
