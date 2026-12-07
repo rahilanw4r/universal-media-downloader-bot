@@ -13,6 +13,6 @@ services:
         value: "@Bootscreen"
       - key: AUTO_SPLIT_OVERSIZED_VIDEOS
         value: "true"
-      - key: MAX_FILE_SIZE_MB
-        value: "50"
+      - key: MAX_CONCURRENT_DOWNLOADS
+        value: "5"
 
