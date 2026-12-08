@@ -395,19 +395,3 @@ def format_admin_dashboard() -> str:
         f"{recent_text}\n\n"
         "💡 <i>Tip: Send <code>/broadcast &lt;message&gt;</code> to send an announcement to all users.</i>"
     )
-
-
-def format_public_dashboard() -> str:
-    """Generate public community stats for regular users."""
-    summary = get_analytics_summary()
-    total_users = summary["total_users"]
-    total_downloads = summary["total_downloads"]
-
-    return (
-        "📊 <b>Universal Media Downloader Statistics</b>\n"
-        "━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-        f"👥 <b>Registered users:</b> <code>{total_users:,}</code>\n"
-        f"📥 <b>Recorded downloads:</b> <code>{total_downloads:,}</code>\n"
-        "⚡ <b>Supported:</b> Instagram, YouTube, TikTok, Pinterest, X, Reddit & 1,000+ sites\n\n"
-        "💬 <i>Enjoying the bot? Share it with friends or add it to your group chats!</i>"
-    )

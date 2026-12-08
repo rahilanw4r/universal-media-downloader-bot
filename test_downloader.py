@@ -221,13 +221,10 @@ class TestDownloader(unittest.TestCase):
                 self.assertEqual(summary["total_users"], 1)
                 self.assertEqual(summary["total_downloads"], 2)
 
-                # Check dashboard generators return non-empty strings
+                # Check admin dashboard generator returns non-empty formatted stats
                 admin_dash = analytics.format_admin_dashboard()
                 self.assertIn("Bot Analytics", admin_dash)
                 self.assertIn("YouTube", admin_dash)
-
-                pub_dash = analytics.format_public_dashboard()
-                self.assertIn("Universal Media Downloader", pub_dash)
 
                 uptime_str = analytics.format_uptime()
                 self.assertTrue(bool(uptime_str))
@@ -1587,7 +1584,6 @@ class TestDownloader(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             d = MediaDownloader(download_dir=Path(td))
             seg_ts_path = Path(td) / "real_seg.ts"
-            mp4_src_path = Path(td) / "real_src.mp4"
             subprocess.run(
                 [FFMPEG_EXE, "-y", "-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.5", "-f", "mpegts", str(seg_ts_path)],
                 stdout=subprocess.DEVNULL,
@@ -1595,12 +1591,6 @@ class TestDownloader(unittest.TestCase):
                 check=True,
             )
             fake_ts = seg_ts_path.read_bytes()
-            subprocess.run(
-                [FFMPEG_EXE, "-y", "-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.5", str(mp4_src_path)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=True,
-            )
 
             # 1. Cookie-less HLS pipeline test (direct dlink missing -> /api/shorturlinfo -> /share/streaming -> TS segments)
             fake_sess = MagicMock()
