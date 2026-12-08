@@ -1246,7 +1246,7 @@ class MediaDownloader:
             str(split_pattern),
         ]
         try:
-            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=300)
+            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=3600)
             parts = sorted(
                 p for p in temp_dir.glob(f"part_*{ext}")
                 if p.is_file() and p != input_path and p.stat().st_size > 0
@@ -1352,6 +1352,9 @@ class MediaDownloader:
             split_parts = self._split_audio_into_parts(target_file, temp_dir, duration=duration)
             if len(split_parts) > 1:
                 return split_parts[0], split_parts, False, True, filesize_mb
+        elif media_type == "album":
+            # Albums/carousels deliver items individually without size-sum blocking or binary .part chunking
+            return target_file, out_files, False, False, filesize_mb
         else:
             split_parts = self._split_file_into_parts(target_file, temp_dir)
             if len(split_parts) > 1:
@@ -1416,9 +1419,9 @@ class MediaDownloader:
             "restrictfilenames": True,
             "windowsfilenames": True,
             "trim_file_name": 50,
-            "socket_timeout": 30,
-            "retries": 5,
-            "fragment_retries": 5,
+            "socket_timeout": 60,
+            "retries": 10,
+            "fragment_retries": 10,
             "concurrent_fragment_downloads": 4,
             "ffmpeg_location": FFMPEG_EXE,
             "js_runtimes": self._get_js_runtimes(),
@@ -1508,22 +1511,26 @@ class MediaDownloader:
                                     "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
                                 )
                             }
-                            resp = requests.get(vid_url, headers=headers, stream=True, timeout=30)
+                            resp = requests.get(vid_url, headers=headers, stream=True, timeout=120)
                             if resp.status_code == 200:
                                 with open(vid_path, "wb") as f:
                                     for chunk in resp.iter_content(chunk_size=STREAM_CHUNK_SIZE):
                                         if chunk:
                                             f.write(chunk)
-                                mb = vid_path.stat().st_size / (1024 * 1024)
+                                vid_path, out_parts, is_comp, is_split, mb = self._enforce_size_or_split(
+                                    vid_path, temp_dir, duration=0, media_type="video", platform_label="Pinterest"
+                                )
                                 return {
                                     "type": "video",
                                     "file_path": vid_path,
-                                    "file_paths": [vid_path],
+                                    "file_paths": out_parts,
                                     "dir_path": temp_dir,
                                     "title": title,
                                     "uploader": author,
                                     "duration": (pin_data.get("video") or {}).get("duration", 0) / 1000,
                                     "thumbnail": (pin_data.get("video") or {}).get("poster"),
+                                    "is_compressed": is_comp,
+                                    "is_split": is_split,
                                     "filesize_mb": mb,
                                 }
         except Exception as e:
@@ -1542,22 +1549,23 @@ class MediaDownloader:
                 raise DownloaderError("No Pinterest file saved.")
             downloaded_path = files[0]
 
-        filesize_mb = downloaded_path.stat().st_size / (1024 * 1024)
-        if filesize_mb > config.MAX_FILE_SIZE_MB:
-            raise DownloaderError(f"File is too large for Telegram ({filesize_mb:.1f} MB > {config.MAX_FILE_SIZE_MB:.0f} MB limit).")
-
         # Strictly determine output type by actual saved file extension
         out_type = "video" if downloaded_path.suffix.lower() in VIDEO_EXTS else "photo"
+        downloaded_path, out_parts, is_comp, is_split, filesize_mb = self._enforce_size_or_split(
+            downloaded_path, temp_dir, duration=0, media_type=out_type, platform_label="Pinterest"
+        )
 
         return {
             "type": out_type,
             "file_path": downloaded_path,
-            "file_paths": [downloaded_path],
+            "file_paths": out_parts,
             "dir_path": temp_dir,
             "title": "Pinterest Pin",
             "uploader": "Pinterest",
             "duration": 0,
             "thumbnail": None,
+            "is_compressed": is_comp,
+            "is_split": is_split,
             "filesize_mb": filesize_mb,
         }
 
@@ -1842,17 +1850,14 @@ class MediaDownloader:
                     "is_split": is_split,
                 }
             else:
-                files = [d["file"] for d in downloaded]
-                valid_files = [f for f in files if (f.stat().st_size / (1024 * 1024)) <= active_limit]
-                if not valid_files:
-                    raise DownloaderError(
-                        f"Media items exceed Telegram's {active_limit:.0f} MB upload limit."
-                    )
-                mb = sum(f.stat().st_size for f in valid_files) / (1024 * 1024)
+                files = [d["file"] for d in downloaded if d.get("file") and Path(d["file"]).exists()]
+                if not files:
+                    return None
+                mb = sum(f.stat().st_size for f in files) / (1024 * 1024)
                 return {
                     "type": "album",
-                    "file_path": valid_files[0],
-                    "file_paths": valid_files,
+                    "file_path": files[0],
+                    "file_paths": files,
                     "dir_path": temp_dir,
                     "title": title,
                     "uploader": uploader,
@@ -2221,11 +2226,11 @@ class MediaDownloader:
         no_new_streak = 0
         fail_streak = 0
 
-        while req_count < 85:
+        while req_count < 320:
             is_complete = bool(known) and min(known) <= 1 and len(known) == (max(known) - min(known) + 1)
             if is_complete and no_new_streak >= max(5, min(10, max_idx + 1)):
                 break
-            budget = min(85, max(24, (max_idx + 1) * 3)) if max_idx >= 0 else 24
+            budget = min(320, max(30, (max_idx + 1) * 4)) if max_idx >= 0 else 30
             if req_count >= budget:
                 break
 
@@ -2309,7 +2314,7 @@ class MediaDownloader:
             [FFMPEG_EXE, "-y", "-f", "concat", "-safe", "0", "-i", str(concat_txt), "-c", "copy", "-movflags", "+faststart", str(mp4_out)],
             capture_output=True,
             text=True,
-            timeout=600,
+            timeout=3600,
         )
         shutil.rmtree(seg_dir, ignore_errors=True)
         if proc.returncode != 0 or not mp4_out.exists() or mp4_out.stat().st_size < 1024:
@@ -2999,7 +3004,7 @@ class MediaDownloader:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 check=True,
-                timeout=600,
+                timeout=3600,
             )
             out_path = mp4_out
         else:
@@ -5546,7 +5551,7 @@ class MediaDownloader:
 
         try:
             logger.info("Splitting %s (%.1f MB) into ~%.0f MB parts (~%d sec segments)...", input_path.name, filesize_mb, limit_mb, segment_time)
-            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=600)
+            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=3600)
             parts = sorted([
                 p for p in temp_dir.glob(f"part_*_{safe_stem}{ext}")
                 if p.is_file() and p != input_path and p.stat().st_size > 0
@@ -5556,9 +5561,40 @@ class MediaDownloader:
                     p for p in temp_dir.glob(f"part_*{ext}")
                     if p.is_file() and p != input_path and p.stat().st_size > 0
                 ])
+
+            # Guarantee single-keyframe recordings split cleanly if -c copy returned 1 oversized file
+            if len(parts) <= 1 and filesize_mb > limit_mb:
+                forced_seg = max(8, segment_time)
+                forced_cmd = [
+                    FFMPEG_EXE, "-y", "-i", str(input_path),
+                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                    "-force_key_frames", f"expr:gte(t,n_forced*{forced_seg})",
+                    "-c:a", "aac", "-b:a", "128k",
+                    "-f", "segment", "-segment_time", str(forced_seg),
+                    "-reset_timestamps", "1", "-movflags", "+faststart",
+                    str(split_pattern),
+                ]
+                subprocess.run(forced_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=3600)
+                parts = sorted([
+                    p for p in temp_dir.glob(f"part_*{ext}")
+                    if p.is_file() and p != input_path and p.stat().st_size > 0
+                ])
+
             if parts:
-                logger.info("Successfully split video into %d parts", len(parts))
-                return parts
+                # Re-split any individual part that exceeded upload ceiling due to sparse keyframes
+                hard_cap_mb = max(limit_mb, 48.0 if limit_mb <= 50.0 else limit_mb + 40.0)
+                final_parts: List[Path] = []
+                for idx_p, part_p in enumerate(parts):
+                    pm_mb = part_p.stat().st_size / (1024 * 1024)
+                    if pm_mb > hard_cap_mb and part_p != input_path:
+                        sub_dir = temp_dir / f"_resplit_{idx_p}"
+                        sub_dir.mkdir(exist_ok=True)
+                        sub_list = self._split_video_into_parts(part_p, sub_dir, target_part_size_mb=limit_mb * 0.75)
+                        final_parts.extend(sub_list if len(sub_list) > 1 else [part_p])
+                    else:
+                        final_parts.append(part_p)
+                logger.info("Successfully split video into %d parts", len(final_parts))
+                return final_parts
         except Exception as e:
             logger.warning("Video splitting failed: %s", e)
 
@@ -5785,10 +5821,7 @@ class MediaDownloader:
         is_split = False
 
         if media_type == "album":
-            active_limit = config.get_max_upload_mb() if hasattr(config, "get_max_upload_mb") else float(config.MAX_FILE_SIZE_MB)
-            filesize_mb = sum(f.stat().st_size for f in out_files) / (1024 * 1024)
-            if filesize_mb > active_limit:
-                raise DownloaderError(f"Media size is {filesize_mb:.1f} MB, which exceeds the {active_limit:.0f} MB limit.")
+            filesize_mb = sum(f.stat().st_size for f in out_files if f.exists()) / (1024 * 1024)
         else:
             target_file, out_files, is_compressed, is_split, filesize_mb = self._enforce_size_or_split(
                 target_file,
@@ -5894,7 +5927,7 @@ class MediaDownloader:
                 "-metadata", f"artist={uploader}",
                 str(mp3_path),
             ]
-            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=300)
+            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=3600)
             media_path.unlink(missing_ok=True)
             if not mp3_path.exists() or mp3_path.stat().st_size < 500:
                 raise ValueError("Converted MP3 file is empty or missing")
@@ -5976,7 +6009,7 @@ class MediaDownloader:
             str(out_mp4),
         ]
         try:
-            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=600)
+            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=3600)
         except Exception:
             # Re-encode video to H.264/AAC if container copy (e.g., VP9 in MP4) fails
             fallback_cmd = [
@@ -5988,7 +6021,7 @@ class MediaDownloader:
                 "-movflags", "+faststart",
                 str(out_mp4),
             ]
-            subprocess.run(fallback_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=900)
+            subprocess.run(fallback_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=3600)
         finally:
             video_path.unlink(missing_ok=True)
             audio_path.unlink(missing_ok=True)
@@ -6017,7 +6050,7 @@ class MediaDownloader:
         }
 
         try:
-            with requests.get(stream_url, headers=base_headers, stream=True, timeout=60) as resp:
+            with requests.get(stream_url, headers=base_headers, stream=True, timeout=300) as resp:
                 if resp.status_code in (200, 206):
                     ctype = (resp.headers.get("Content-Type") or "").lower()
                     if "text/html" in ctype or "application/json" in ctype:
@@ -6070,7 +6103,7 @@ class MediaDownloader:
         total_size = 0
         try:
             with open(out_path, "wb") as f:
-                for _ in range(1000):
+                for _ in range(2500):
                     hdrs = dict(base_headers)
                     hdrs["Range"] = f"bytes={offset}-{offset + chunk_span - 1}"
                     with requests.get(stream_url, headers=hdrs, stream=True, timeout=45) as resp:
@@ -6955,7 +6988,7 @@ class MediaDownloader:
                         out_mp3 = temp_dir / f"extracted_{uuid.uuid4().hex[:8]}.mp3"
                         subprocess.run(
                             [FFMPEG_EXE, "-y", "-i", str(v_path), "-vn", "-acodec", "libmp3lame", "-b:a", "192k", str(out_mp3)],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=180,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=3600,
                         )
                         v_path.unlink(missing_ok=True)
                         if out_mp3.exists() and out_mp3.stat().st_size > 500:

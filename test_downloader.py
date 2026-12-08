@@ -1784,6 +1784,98 @@ class TestDownloader(unittest.TestCase):
                 self.assertEqual(res2["title"], "CustomVideo.mkv")
                 self.assertEqual(seen_dl_urls[-1], "https://s3.cdn.example/CustomVideo.mkv")
 
+    def test_unlimited_2gb_and_duration_handling(self):
+        """Bot imposes no download size or video duration cap and splits/uploads up to 2GB+."""
+        d = MediaDownloader()
+
+        # 1. Base yt-dlp options have zero filesize or duration match_filter caps
+        opts = d._get_ydl_base_opts(use_cookies=False, target_url="https://www.youtube.com/watch?v=abc")
+        self.assertNotIn("max_filesize", opts)
+        self.assertNotIn("match_filter", opts)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+
+            # 2. Albums never fail on combined total size above 50 MB
+            album_item = td_path / "album_big.mp4"
+            with open(album_item, "wb") as f:
+                f.seek(65 * 1024 * 1024 - 1)
+                f.write(b"\0")
+            with patch.object(config, "get_max_upload_mb", return_value=50.0):
+                out_f, out_paths, compressed, is_split, final_mb = d._enforce_size_or_split(
+                    album_item, td_path, duration=7200, media_type="album", platform_label="Instagram"
+                )
+            self.assertEqual(out_f, album_item)
+            self.assertEqual(out_paths, [album_item])
+            self.assertFalse(compressed)
+            self.assertFalse(is_split)
+            self.assertGreater(final_mb, 60.0)
+
+            # 3. Pinterest oversized video delegates to _enforce_size_or_split instead of raising
+            fake_pin_client = MagicMock()
+            fake_pin_client.get_pin.return_value = {
+                "ok": True,
+                "author": {"username": "creator"},
+                "pin": {
+                    "id": "pin123",
+                    "title": "Long Pin",
+                    "media_type": "video",
+                    "video": {
+                        "duration": 180000,
+                        "poster": "https://i.pinimg.com/poster.jpg",
+                        "formats": [{"url": "https://v.pinimg.com/videos/mc/720p/aa/bb/cc.mp4", "quality": "V_720P"}],
+                    },
+                },
+            }
+            fake_vid_resp = MagicMock(
+                status_code=200,
+                iter_content=lambda chunk_size=131072: [b"\x00" * 1024],
+            )
+            part1 = td_path / "pin_part001.mp4"
+            part2 = td_path / "pin_part002.mp4"
+            part1.write_bytes(b"p1")
+            part2.write_bytes(b"p2")
+            with patch("downloader.Pinterest", return_value=fake_pin_client), \
+                 patch("downloader.requests.get", return_value=fake_vid_resp), \
+                 patch.object(d, "_enforce_size_or_split", return_value=(part1, [part1, part2], False, True, 88.0)) as mock_enforce:
+                res = d._download_pinterest("https://www.pinterest.com/pin/123456/", td_path)
+            self.assertEqual(mock_enforce.call_count, 1)
+            self.assertTrue(res["is_split"])
+            self.assertEqual(res["file_paths"], [part1, part2])
+
+            # 4. Sparse-keyframe -c copy output triggers keyframe re-encode fallback in _split_video_into_parts
+            big_vid = td_path / "sparse_keyframe.mp4"
+            with open(big_vid, "wb") as f:
+                f.seek(62 * 1024 * 1024 - 1)
+                f.write(b"\0")
+
+            def fake_ffmpeg_split(cmd, **kwargs):
+                out_pat = cmd[-1]
+                prefix = Path(out_pat).name.split("%03d")[0]
+                # Forced-keyframe pass contains libx264; copy pass only emits 1 oversized file
+                if "libx264" in cmd:
+                    for idx in range(2):
+                        p = td_path / f"{prefix}{idx:03d}.mp4"
+                        with open(p, "wb") as f:
+                            f.seek(31 * 1024 * 1024 - 1)
+                            f.write(b"\0")
+                else:
+                    p0 = td_path / f"{prefix}000.mp4"
+                    with open(p0, "wb") as f:
+                        f.seek(62 * 1024 * 1024 - 1)
+                        f.write(b"\0")
+                return MagicMock(returncode=0, stderr="")
+
+            with patch.object(config, "get_max_upload_mb", return_value=50.0), \
+                 patch("downloader.subprocess.run", side_effect=fake_ffmpeg_split):
+                parts = d._split_video_into_parts(big_vid, td_path, target_part_size_mb=44.0, duration=3600.0)
+            self.assertEqual(len(parts), 2)
+
+            # 5. Local Bot API server unlocks full 2000 MB (2 GB) single-file ceiling
+            with patch.object(config, "is_local_api_active", return_value=True), \
+                 patch.object(config, "MAX_FILE_SIZE_MB", 2000.0):
+                self.assertEqual(config.get_max_upload_mb(), 2000.0)
+
 
 if __name__ == "__main__":
     unittest.main()
