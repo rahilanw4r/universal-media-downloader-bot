@@ -110,14 +110,24 @@ ENABLE_VIDEO_COMPRESSION = os.getenv("ENABLE_VIDEO_COMPRESSION", "false").lower(
 FORCE_SUB_CHANNEL = os.getenv("FORCE_SUB_CHANNEL", "@BootScreenCommunity").strip()
 FORCE_SUB_LABEL = os.getenv("FORCE_SUB_LABEL", "Community").strip() or "Community"
 
-def get_force_sub_url() -> str:
-    """Return canonical https://t.me/<handle> invite URL for FORCE_SUB_CHANNEL."""
+def get_force_sub_chat_id() -> str:
+    """Return normalized @username or numeric chat ID for Telegram get_chat_member."""
     ch = (FORCE_SUB_CHANNEL or "").strip()
     if not ch or ch.lower() in ("none", "off", "false", "disable", "disabled"):
         return ""
-    if ch.startswith(("http://", "https://")):
+    if "t.me/" in ch:
+        ch = ch.split("t.me/", 1)[1].split("?", 1)[0].strip("/")
+    if ch.lstrip("-").isdigit():
         return ch
-    return f"https://t.me/{ch.lstrip('@')}"
+    return "@" + ch.lstrip("@")
+
+
+def get_force_sub_url() -> str:
+    """Return canonical https://t.me/<handle> invite URL for FORCE_SUB_CHANNEL."""
+    chat_id = get_force_sub_chat_id()
+    if not chat_id or chat_id.lstrip("-").isdigit():
+        return ""
+    return f"https://t.me/{chat_id.lstrip('@')}"
 
 # Promotional buttons attached to media responses (Mod APKs + 4K Wallpapers)
 PROMO_CHANNELS_ENABLED = os.getenv("PROMO_CHANNELS_ENABLED", "true").lower() in ("1", "true", "yes")

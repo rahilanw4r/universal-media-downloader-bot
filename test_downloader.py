@@ -294,6 +294,7 @@ class TestDownloader(unittest.TestCase):
         self.assertTrue(hasattr(config, "FORCE_SUB_CHANNEL"))
         self.assertEqual(config.FORCE_SUB_CHANNEL, "@BootScreenCommunity")
         self.assertEqual(config.FORCE_SUB_LABEL, "Community")
+        self.assertEqual(config.get_force_sub_chat_id(), "@BootScreenCommunity")
         self.assertEqual(config.get_force_sub_url(), "https://t.me/BootScreenCommunity")
 
     def test_community_force_sub_gate_and_verification(self):
@@ -319,6 +320,7 @@ class TestDownloader(unittest.TestCase):
 
             ctx = MagicMock()
             ctx.bot = MagicMock()
+            ctx.bot.username = "testbot"
             ctx.bot.get_chat_member = AsyncMock(return_value=MagicMock(status="left", is_member=False))
 
             # Non-member must be blocked and see Community button linking to BootScreenCommunity without BootScreen text
@@ -334,7 +336,7 @@ class TestDownloader(unittest.TestCase):
             self.assertIn("https://t.me/BootScreenCommunity", btn_urls)
             self.assertTrue(any("Community" in t and "bootscreen" not in t.lower() for t in btn_texts))
 
-            # Callback still fails while status="left", then succeeds after joining
+            # Callback still fails while status="left", then unlocks in-place when status="member"
             cb_upd = MagicMock()
             cb_upd.effective_user = regular_user
             cb_upd.effective_chat = MagicMock(type="private", id=4242)
@@ -344,19 +346,20 @@ class TestDownloader(unittest.TestCase):
             cb_upd.callback_query.data = "check_membership"
             cb_upd.callback_query.answer = AsyncMock()
             cb_upd.callback_query.message = MagicMock()
-            cb_upd.callback_query.message.delete = AsyncMock()
+            cb_upd.callback_query.message.edit_text = AsyncMock()
 
             asyncio.run(bot.button_callback_handler(cb_upd, ctx))
             cb_upd.callback_query.answer.assert_called_once()
             self.assertIn("Community", cb_upd.callback_query.answer.call_args[0][0])
+            cb_upd.callback_query.message.edit_text.assert_not_called()
 
-            # Now simulate user joined!
+            # Simulate user joined -> gate transforms seamlessly into /start menu
             ctx.bot.get_chat_member = AsyncMock(return_value=MagicMock(status="member", is_member=True))
             cb_upd.callback_query.answer.reset_mock()
-            with patch("bot.start_command", new=AsyncMock()) as mock_start:
-                asyncio.run(bot.button_callback_handler(cb_upd, ctx))
-                self.assertIn("Verified", cb_upd.callback_query.answer.call_args[0][0])
-                mock_start.assert_called_once()
+            asyncio.run(bot.button_callback_handler(cb_upd, ctx))
+            self.assertIn("Verified", cb_upd.callback_query.answer.call_args[0][0])
+            cb_upd.callback_query.message.edit_text.assert_called_once()
+            self.assertIn("Send any link", cb_upd.callback_query.message.edit_text.call_args[0][0])
 
     def test_bot_command_handlers(self):
         try:
