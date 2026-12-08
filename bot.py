@@ -183,13 +183,33 @@ class ProgressTracker:
         asyncio.run_coroutine_threadsafe(_edit(), self.loop)
 
 
+async def _is_user_community_member(bot_obj, user) -> bool:
+    """Check whether a user is a current member of the configured Community channel."""
+    if not user:
+        return False
+    if config.is_admin(user):
+        return True
+    chat_id = config.get_force_sub_chat_id() if hasattr(config, "get_force_sub_chat_id") else (config.FORCE_SUB_CHANNEL or "").strip()
+    if not chat_id or chat_id.lower() in ("none", "off", "false", "disable", "disabled"):
+        return True
+    try:
+        member = await bot_obj.get_chat_member(chat_id=chat_id, user_id=user.id)
+        status = getattr(member, "status", "")
+        return status in ("member", "administrator", "creator") or (
+            status == "restricted" and getattr(member, "is_member", False)
+        )
+    except Exception as e:
+        # If bot is not an admin in the channel or lacks permissions, fail open gracefully
+        logger.warning(f"Could not verify membership in {chat_id}: {e}. Failing open.")
+        return True
+
+
 async def require_channel_membership(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
-    """Require users to join the public updates channel before using bot features."""
+    """Require users to join the Community channel before using bot features."""
     user = update.effective_user
     if not user:
         return False
 
-    # Admins always bypass channel requirement
     if config.is_admin(user):
         return True
 
@@ -198,29 +218,18 @@ async def require_channel_membership(update: Update, context: ContextTypes.DEFAU
     if chat and chat.type in ("group", "supergroup"):
         return True
 
-    channel = config.FORCE_SUB_CHANNEL
-    if not channel or channel.lower() in ("none", "off", "false", "disable", "disabled"):
+    channel_url = config.get_force_sub_url()
+    if not channel_url:
         return True
 
-    channel_url = config.get_force_sub_url() or f"https://t.me/{channel.lstrip('@')}"
+    if await _is_user_community_member(context.bot, user):
+        return True
+
     community_label = html.escape(getattr(config, "FORCE_SUB_LABEL", "Community") or "Community")
-
-    try:
-        member = await context.bot.get_chat_member(chat_id=channel, user_id=user.id)
-        status = getattr(member, "status", "")
-        if status in ("member", "administrator", "creator") or (
-            status == "restricted" and getattr(member, "is_member", False)
-        ):
-            return True
-    except Exception as e:
-        # If bot is not in the channel or lacks permissions, fail open gracefully
-        logger.warning(f"Could not verify membership in {channel}: {e}. Failing open.")
-        return True
-
     message = (
         f"🔒 <b>Join our {community_label} to use this bot!</b>\n\n"
         f"1. Tap <b>🚀 Join {community_label}</b> below to join.\n"
-        f"2. Return here and tap <b>✅ I've Joined — Verify</b> to continue."
+        f"2. Come back here and tap <b>✅ I've Joined — Verify</b> to unlock."
     )
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton(f"🚀 Join {community_label}", url=channel_url)],
@@ -1806,27 +1815,29 @@ async def button_callback_handler(update: Update, context: ContextTypes.DEFAULT_
 
     # Handle membership verification before the normal auth gate.
     if data == "check_membership":
-        channel = config.FORCE_SUB_CHANNEL
         community_label = getattr(config, "FORCE_SUB_LABEL", "Community") or "Community"
-        is_member = True
-        if channel and channel.lower() not in ("none", "off", "false", "disable", "disabled") and not config.is_admin(user):
-            try:
-                member = await context.bot.get_chat_member(chat_id=channel, user_id=user.id)
-                status = getattr(member, "status", "")
-                is_member = status in ("member", "administrator", "creator") or (
-                    status == "restricted" and getattr(member, "is_member", False)
-                )
-            except Exception as e:
-                logger.warning(f"Could not verify membership in {channel} on callback: {e}. Failing open.")
-                is_member = True
+        is_member = await _is_user_community_member(context.bot, user)
 
         if is_member:
             await query.answer(f"✅ Verified! Welcome to the {community_label}.", show_alert=True)
+            bot_username = context.bot.username if (context.bot and context.bot.username) else ""
+            welcome_text, reply_markup = _build_start_view(user, bot_username)
             try:
-                await query.message.delete()
+                await query.message.edit_text(
+                    welcome_text,
+                    reply_markup=reply_markup,
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                )
             except Exception:
-                pass
-            await start_command(update, context)
+                chat_id = update.effective_chat.id if update.effective_chat else user_id
+                await context.bot.send_message(
+                    chat_id=chat_id,
+                    text=welcome_text,
+                    reply_markup=reply_markup,
+                    parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True,
+                )
         else:
             await query.answer(f"⚠️ Please join our {community_label} first, then tap Verify!", show_alert=True)
         return
