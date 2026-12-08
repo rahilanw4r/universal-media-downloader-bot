@@ -1014,8 +1014,8 @@ async def _run_execute_download(
                                 await context.bot.send_media_group(
                                     chat_id=chat_id,
                                     media=media,
-                                    read_timeout=300,
-                                    write_timeout=300,
+                                    read_timeout=1800,
+                                    write_timeout=1800,
                                 )
                             except Exception as e:
                                 err_str = str(e).lower()
@@ -1030,8 +1030,8 @@ async def _run_execute_download(
                                     await context.bot.send_media_group(
                                         chat_id=chat_id,
                                         media=media,
-                                        read_timeout=300,
-                                        write_timeout=300,
+                                        read_timeout=1800,
+                                        write_timeout=1800,
                                     )
                                 elif any(k in err_str for k in ("image_process_failed", "failed to send message", "photo_invalid", "too big")):
                                     logger.warning("send_media_group failed with %s; falling back to individual items...", e)
@@ -1390,10 +1390,12 @@ async def _run_execute_download(
                                     elif any(x in err_str for x in ("entity too large", "too large", "413")):
                                         logger.warning("Video rejected with %s; performing automatic emergency split...", e)
                                         split_dir = Path(dir_path) if dir_path else Path(file_path).parent
+                                        cur_limit = config.get_max_upload_mb()
+                                        emerg_mb = 44.0 if cur_limit <= 50.0 else min(cur_limit - 50.0, 1950.0)
                                         split_parts = downloader._split_video_into_parts(
                                             Path(file_path),
                                             split_dir,
-                                            target_part_size_mb=44.0,
+                                            target_part_size_mb=emerg_mb,
                                             duration=duration,
                                         )
                                         if len(split_parts) > 1:
@@ -2530,8 +2532,8 @@ def main():
         Application.builder()
         .token(config.TELEGRAM_BOT_TOKEN)
         .concurrent_updates(True)
-        .read_timeout(1800)
-        .write_timeout(1800)
+        .read_timeout(3600)
+        .write_timeout(3600)
         .connect_timeout(60)
         .pool_timeout(60)
         .post_init(post_init)
