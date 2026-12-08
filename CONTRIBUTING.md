@@ -9,8 +9,8 @@ Thank you for your interest in contributing to this open-source project! We welc
 1. **Fork the repository** on GitHub.
 2. **Clone your fork** locally:
    ```bash
-   git clone https://github.com/RahilAnw4r/universal-media-downloader-bot.git
-   cd universal-media-downloader-bot
+   git clone https://github.com/<your-username>/<your-repo>.git
+   cd <your-repo>
    ```
 3. **Create a virtual environment**:
    ```bash
@@ -29,7 +29,7 @@ Thank you for your interest in contributing to this open-source project! We welc
 
 Before submitting a pull request, always run the test suite:
 ```bash
-python test_downloader.py
+python3 -m unittest test_downloader.py -v
 ```
 Ensure all tests pass.
 

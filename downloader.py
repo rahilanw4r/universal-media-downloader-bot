@@ -5266,16 +5266,6 @@ class MediaDownloader:
             "is_profile": True,
         }
 
-    async def download_profile(
-        self,
-        platform: str,
-        username: str,
-        profile_url: str = "",
-    ) -> Dict[str, Any]:
-        """Download profile picture asynchronously."""
-        temp_dir = Path(tempfile.mkdtemp(dir=str(self.download_dir)))
-        return await asyncio.to_thread(self._download_profile_avatar, platform, username, profile_url, temp_dir)
-
     def _download_direct_image(self, url: str, temp_dir: Path) -> Optional[Dict[str, Any]]:
         """Download a direct image file (.jpg, .png, .webp, etc.)."""
         if not requests:
@@ -6107,10 +6097,8 @@ class MediaDownloader:
         vetted = [
             "https://api.piped.private.coffee",
             "https://pipedapi.ducks.party",
-            "https://api.piped.yt",
-            "https://pipedapi.kavin.rocks",
-            "https://piped-api.codespace.cz",
         ]
+        dead_piped = {"https://api.piped.yt", "https://piped-api.codespace.cz", "https://pipedapi.kavin.rocks"}
         now = time.time()
         cached = self._YOUTUBE_RELAY_CACHE.get("piped")
         if cached and now - cached[0] < 1800:
@@ -6127,7 +6115,7 @@ class MediaDownloader:
                         found = re.findall(r"https://[a-zA-Z0-9.-]*piped[a-zA-Z0-9.-]*", resp.text)
                         for u in found:
                             cu = u.rstrip("/")
-                            if ("api" in cu.lower() or "private.coffee" in cu.lower()) and cu not in discovered:
+                            if cu not in dead_piped and ("api" in cu.lower() or "private.coffee" in cu.lower()) and cu not in discovered:
                                 discovered.append(cu)
                 except Exception:
                     pass
