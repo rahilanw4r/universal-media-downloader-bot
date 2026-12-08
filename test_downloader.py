@@ -1558,8 +1558,9 @@ class TestDownloader(unittest.TestCase):
                  patch.object(d, "_get_invidious_instances", return_value=["https://inv.example"]), \
                  patch("downloader.requests.get", side_effect=fake_get):
 
-                # 1. Cascading fallback skips failing pytubefix & Cobalt -> succeeds via Piped with Range retry
+                # 1. Cascading fallback skips pytubefix & Invidious & Cobalt -> succeeds via Piped with Range retry
                 with patch.object(d, "_download_youtube_pytubefix", return_value=None), \
+                     patch.object(d, "_download_youtube_invidious", return_value=None), \
                      patch.object(d, "_download_youtube_cobalt", return_value=None):
                     piped_res = d._download_youtube_fallbacks("https://www.youtube.com/watch?v=jNQXAC9IVRw", Path(td))
                     self.assertIsNotNone(piped_res)
@@ -1567,8 +1568,11 @@ class TestDownloader(unittest.TestCase):
                     self.assertEqual(piped_res["title"], "Piped Relay Video")
                     self.assertTrue(Path(piped_res["file_path"]).exists())
 
-                # 2. If Piped also unavailable -> succeeds via Invidious with Origin/Referer headers
-                inv_res = d._download_youtube_invidious("https://www.youtube.com/watch?v=jNQXAC9IVRw", Path(td))
+                # 2. Relay-first order invokes Invidious with Origin/Referer headers cleanly
+                with patch.object(d, "_download_youtube_pytubefix", return_value=None), \
+                     patch.object(d, "_download_youtube_cobalt", return_value=None), \
+                     patch.object(d, "_download_youtube_piped", return_value=None):
+                    inv_res = d._download_youtube_fallbacks("https://www.youtube.com/watch?v=jNQXAC9IVRw", Path(td))
                 self.assertIsNotNone(inv_res)
                 self.assertEqual(inv_res["type"], "video")
                 self.assertEqual(inv_res["title"], "Invidious Relay Video")

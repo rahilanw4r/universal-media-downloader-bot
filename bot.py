@@ -1467,18 +1467,22 @@ async def _run_execute_download(
                 logger.error(f"Download error: {e}")
                 raw_err = str(e)
                 if platform == "Instagram" and any(x in raw_err.lower() for x in ("requires authentication", "empty media response", "api is not granting access", "redirect to login", "login", "sign in", "unauthorized", "checkpoint", "require_login", "rate limit")):
-                    help_note = (
-                        "\n\n💡 <b>Instagram Authentication Notice:</b>\n"
-                        "Instagram requires an active account session to access this post from automated servers.\n\n"
-                        "<b>How to enable Instagram downloads:</b>\n"
-                        "1. Export your Instagram cookies using the <b>Get cookies.txt LOCALLY</b> browser extension.\n"
-                        "2. Send the <code>cookies.txt</code> file directly in chat or use <code>/cookies</code> (or set <code>INSTAGRAM_COOKIES</code> in <code>.env</code>)."
-                    )
+                    if config.is_admin(update.effective_user):
+                        help_note = (
+                            "\n\n💡 <b>Admin Instagram Auth Notice:</b>\n"
+                            "Instagram requires an active account session to access this post.\n"
+                            "Upload <code>cookies.txt</code> via <code>/cookies</code> or set <code>INSTAGRAM_COOKIES</code> in <code>.env</code>."
+                        )
+                    else:
+                        help_note = "\n\n🔒 <i>This Instagram post is private or currently rate-limited upstream. Please try again shortly.</i>"
                 elif platform == "YouTube" and any(x in raw_err.lower() for x in ("blocked", "sign in", "bot", "cookies", "youtube_proxy")):
-                    help_note = (
-                        "\n\n💡 <b>YouTube IP Bypass Tip:</b> Upload fresh cookies via <code>/cookies</code> "
-                        "or configure <code>YOUTUBE_PROXY</code> / <code>COBALT_API_URL</code> in environment variables."
-                    )
+                    if config.is_admin(update.effective_user):
+                        help_note = (
+                            "\n\n💡 <b>Admin YouTube IP Bypass Tip:</b> Upload fresh cookies via <code>/cookies</code> "
+                            "or set <code>YOUTUBE_PROXY</code> / <code>INVIDIOUS_API_URL</code> / <code>COBALT_API_URL</code> in <code>.env</code>."
+                        )
+                    else:
+                        help_note = "\n\n⏳ <i>YouTube temporarily rate-limited this request. Please try again in a moment.</i>"
                 elif platform != "Reddit" and any(x in raw_err.lower() for x in ("login required", "sign in", "bot detection", "confirm you're not a bot", "ndus", "appicrypt", "terabox links require", "diskwala links are protected")):
                     if config.is_admin(update.effective_user):
                         help_note = (

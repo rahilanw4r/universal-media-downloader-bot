@@ -5623,6 +5623,9 @@ class MediaDownloader:
             "new_player_ytcfg",
         )
 
+        bot_err_count = 0
+        has_yt_proxy = bool(is_youtube_url(url) and getattr(config, "YOUTUBE_PROXY", "").strip())
+
         for att_idx, att in enumerate(attempts):
             cur_opts = build_opts_fn(att)
             try:
@@ -5632,6 +5635,15 @@ class MediaDownloader:
             except Exception as err:
                 last_err = err
                 err_str = str(err).lower()
+                is_ip_bot = any(k in err_str for k in ("sign in to confirm", "confirm you're not a bot", "confirm you\u2019re not a bot"))
+                if is_ip_bot and not att.get("use_cookies") and not has_yt_proxy:
+                    bot_err_count += 1
+                    if bot_err_count >= 2:
+                        logger.warning(
+                            "YouTube IP-level bot block confirmed (%d cookie-less attempts); switching early to relay engines.",
+                            bot_err_count,
+                        )
+                        break
                 is_retryable = any(k in err_str for k in retry_keywords)
                 if is_retryable and att_idx < len(attempts) - 1:
                     logger.warning(
@@ -6040,6 +6052,18 @@ class MediaDownloader:
             logger.debug("Direct proxied stream failed on %s: %s", stream_url[:80], e)
             out_path.unlink(missing_ok=True)
 
+        if cffi_requests:
+            try:
+                cr = cffi_requests.get(stream_url, headers=base_headers, impersonate="chrome124", timeout=60)
+                ctype = (cr.headers.get("Content-Type") or "").lower()
+                if cr.status_code in (200, 206) and cr.content and "text/html" not in ctype and "application/json" not in ctype:
+                    out_path.write_bytes(cr.content)
+                    if out_path.stat().st_size >= 1000:
+                        return True
+                    out_path.unlink(missing_ok=True)
+            except Exception:
+                out_path.unlink(missing_ok=True)
+
         # Chunked HTTP Range fallback (many Piped/Invidious proxies return 206 only with explicit Range)
         chunk_span = 4 * 1024 * 1024  # 4 MB per range slice
         offset = 0
@@ -6128,7 +6152,7 @@ class MediaDownloader:
             if norm and norm not in seen:
                 seen.add(norm)
                 merged.append(norm)
-        return merged[:10]
+        return merged[:4]
 
     def _get_invidious_instances(self) -> List[str]:
         """Return prioritized Invidious API endpoints with healthy dynamic discovery."""
@@ -6145,7 +6169,7 @@ class MediaDownloader:
             discovered: List[str] = []
             if requests:
                 try:
-                    r = requests.get("https://api.invidious.io/instances.json?sort_by=health", timeout=7)
+                    r = requests.get("https://api.invidious.io/instances.json?sort_by=health", timeout=6)
                     if r.status_code == 200:
                         for item in r.json():
                             if (
@@ -6156,11 +6180,11 @@ class MediaDownloader:
                                 and item[1].get("type") == "https"
                             ):
                                 uri = (item[1].get("uri") or f"https://{item[0]}").rstrip("/")
-                                if uri not in discovered:
+                                if not any(uri.endswith(bad) for bad in (".onion", ".ygg", ".i2p")) and uri not in discovered:
                                     discovered.append(uri)
                 except Exception:
                     pass
-            self._YOUTUBE_RELAY_CACHE["invidious"] = (now, discovered[:10])
+            self._YOUTUBE_RELAY_CACHE["invidious"] = (now, discovered[:8])
 
         vetted = [
             "https://yt.chocolatemoo53.com",
@@ -6169,12 +6193,12 @@ class MediaDownloader:
         ]
         seen = set()
         merged: List[str] = []
-        for u in instances + discovered + vetted:
+        for u in instances + vetted + discovered:
             norm = u.rstrip("/")
             if norm and norm not in seen:
                 seen.add(norm)
                 merged.append(norm)
-        return merged[:8]
+        return merged[:6]
 
     def _download_youtube_cobalt(
         self,
@@ -6297,7 +6321,7 @@ class MediaDownloader:
                 r = requests.get(
                     f"{base}/streams/{vid}",
                     headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
-                    timeout=10,
+                    timeout=5,
                 )
                 if r.status_code != 200:
                     continue
@@ -6425,11 +6449,17 @@ class MediaDownloader:
 
         for base in self._get_invidious_instances():
             try:
+                inv_url = f"{base}/api/v1/videos/{vid}?local=true"
                 r = requests.get(
-                    f"{base}/api/v1/videos/{vid}?local=true",
+                    inv_url,
                     headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
-                    timeout=10,
+                    timeout=6,
                 )
+                if r.status_code != 200 and cffi_requests:
+                    try:
+                        r = cffi_requests.get(inv_url, headers={"Accept": "application/json"}, impersonate="chrome124", timeout=6)
+                    except Exception:
+                        pass
                 if r.status_code != 200:
                     continue
                 data = r.json()
@@ -6456,21 +6486,37 @@ class MediaDownloader:
                             return self._finalize_youtube_audio(
                                 raw_aud, temp_dir, title=title, uploader=uploader, duration=duration, thumb_url=thumb_url
                             )
+                    for p_item in sorted(prog, key=_res_num):
+                        raw_prog = temp_dir / f"inv_prog_{vid}.mp4"
+                        if self._download_proxied_media_url(_abs_url(base, p_item["url"]), raw_prog, base, progress_callback):
+                            return self._finalize_youtube_audio(
+                                raw_prog, temp_dir, title=title, uploader=uploader, duration=duration, thumb_url=thumb_url
+                            )
                     continue
 
                 cap = resolution if (resolution and resolution > 0) else 9999
                 vid_tracks = [
                     f for f in adaptive
-                    if "video/mp4" in str(f.get("type") or "").lower() and 0 < _res_num(f) <= cap
+                    if ("video/mp4" in str(f.get("type") or "").lower() or "video/webm" in str(f.get("type") or "").lower())
+                    and 0 < _res_num(f) <= cap
                 ]
-                vid_tracks.sort(key=_res_num, reverse=True)
+                vid_tracks.sort(
+                    key=lambda f: (
+                        _res_num(f),
+                        1 if "avc1" in str(f.get("type") or "").lower() else 0,
+                        1 if "video/mp4" in str(f.get("type") or "").lower() else 0,
+                    ),
+                    reverse=True,
+                )
 
                 if vid_tracks and aud_tracks:
-                    v_raw = temp_dir / f"inv_v_{vid}.mp4"
+                    v_item = vid_tracks[0]
+                    v_ext = ".webm" if "video/webm" in str(v_item.get("type") or "").lower() else ".mp4"
+                    v_raw = temp_dir / f"inv_v_{vid}{v_ext}"
                     a_item = aud_tracks[0]
                     a_ext = ".m4a" if "mp4" in str(a_item.get("type") or "").lower() else ".webm"
                     a_raw = temp_dir / f"inv_a_{vid}{a_ext}"
-                    if self._download_proxied_media_url(_abs_url(base, vid_tracks[0]["url"]), v_raw, base, progress_callback) and \
+                    if self._download_proxied_media_url(_abs_url(base, v_item["url"]), v_raw, base, progress_callback) and \
                        self._download_proxied_media_url(_abs_url(base, a_item["url"]), a_raw, base):
                         out_mp4 = temp_dir / f"yt_{vid}.mp4"
                         self._mux_video_and_audio_tracks(v_raw, a_raw, out_mp4)
@@ -6537,7 +6583,8 @@ class MediaDownloader:
             return visitor_data, po_token
 
         po_required_clients = {"WEB", "WEB_EMBED", "WEB_MUSIC", "WEB_SAFARI", "MWEB", "ANDROID"}
-        clients_to_try = ["VISION_OS", "ANDROID_VR", "IOS", "TV_SIMPLY", "MWEB", "WEB_EMBED", "WEB"]
+        clients_to_try = ["VISION_OS", "ANDROID_VR", "IOS", "TV_SIMPLY", "MWEB", "WEB_EMBED", "WEB"] if yt_proxy else ["VISION_OS", "ANDROID_VR", "IOS", "TV_SIMPLY"]
+        bot_fail_count = 0
 
         for client in clients_to_try:
             try:
@@ -6609,6 +6656,10 @@ class MediaDownloader:
                 raise
             except Exception as e:
                 logger.debug("pytubefix client %s failed for %s: %s", client, url, e)
+                if not yt_proxy and any(k in str(e).lower() for k in ("bot", "sign in", "confirm")):
+                    bot_fail_count += 1
+                    if bot_fail_count >= 2:
+                        break
                 continue
 
         return None
@@ -6623,17 +6674,25 @@ class MediaDownloader:
     ) -> Optional[Dict[str, Any]]:
         """
         Run multi-technology YouTube fallback ladder:
-        1. pytubefix (VISION_OS / ANDROID_VR / Node BotGuard PoToken)
-        2. Cobalt external relay pool
-        3. Piped federated proxy pool (bypasses server IP blocks)
-        4. Invidious federated local=true proxy pool (bypasses server IP blocks)
+        - When YOUTUBE_PROXY is set: pytubefix (proxy) -> Invidious -> Cobalt -> Piped.
+        - When no proxy is set (direct IP flagged by YouTube): Invidious -> Cobalt -> Piped -> pytubefix.
         """
-        for engine_fn in (
-            self._download_youtube_pytubefix,
-            self._download_youtube_cobalt,
-            self._download_youtube_piped,
-            self._download_youtube_invidious,
-        ):
+        if getattr(config, "YOUTUBE_PROXY", "").strip():
+            ladder = (
+                self._download_youtube_pytubefix,
+                self._download_youtube_invidious,
+                self._download_youtube_cobalt,
+                self._download_youtube_piped,
+            )
+        else:
+            ladder = (
+                self._download_youtube_invidious,
+                self._download_youtube_cobalt,
+                self._download_youtube_piped,
+                self._download_youtube_pytubefix,
+            )
+
+        for engine_fn in ladder:
             res = engine_fn(
                 url,
                 temp_dir,
