@@ -1,6 +1,7 @@
+<h1 align="center"><img src=".github/assets/header.svg" width="100%" alt="Media Downloader: Video and audio through Telegram" /></h1>
+
 <div align="center">
 
-# ⚡ Universal Media Downloader Bot
 
 **An async, multi-engine Telegram bot for downloading videos, audio, albums, documents, and HD avatars in full original quality from 1,000+ platforms — with cookie-less YouTube datacenter bypass, TeraBox/DiskWala cloud support, and automatic multi-part splitting.**
 
@@ -25,6 +26,21 @@
 </div>
 
 ---
+
+## Start here
+
+**Use it**
+
+Run your own bot with a token from [@BotFather](https://t.me/BotFather).
+
+**Get the code**
+
+```bash
+git clone https://github.com/rahilanw4r/universal-media-downloader-bot.git
+cd universal-media-downloader-bot
+```
+
+Then follow "Quick Start".
 
 ## 🌟 Overview
 
@@ -330,6 +346,4 @@ universal-media-downloader-bot/
 
 Distributed under the **MIT License**. See [`LICENSE`](LICENSE) for full terms.
 
----
-
-<p align="center">Built by <a href="https://github.com/rahilanw4r">Rahil Anwar</a> · <a href="https://github.com/rahilanw4r?tab=repositories">More projects</a></p>
+<p align="center"><img src=".github/assets/footer.svg" width="100%" alt="Made by Rahil Anwar" /></p>
