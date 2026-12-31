@@ -329,3 +329,7 @@ universal-media-downloader-bot/
 ## 📄 License
 
 Distributed under the **MIT License**. See [`LICENSE`](LICENSE) for full terms.
+
+---
+
+<p align="center">Built by <a href="https://github.com/rahilanw4r">Rahil Anwar</a> · <a href="https://github.com/rahilanw4r?tab=repositories">More projects</a></p>
